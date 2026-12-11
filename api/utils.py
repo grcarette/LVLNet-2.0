@@ -35,3 +35,13 @@ def require_api_key(provided_key: str | None = Security(_api_key_header)) -> Non
             status.HTTP_401_UNAUTHORIZED,
             "Invalid or missing API key",
         )
+
+def has_api_key(provided_key: str | None = Security(_api_key_header)) -> bool:
+    """FastAPI dependency for public reads that show more to a trusted caller: True only
+    when the `X-API-Key` header holds the configured key. Never raises, so a caller
+    without the key (or a server without one configured) simply gets the public answer.
+    Constant-time, as require_api_key."""
+    expected_key = os.getenv("PACKS_API_KEY")
+    if not expected_key or not provided_key:
+        return False
+    return secrets.compare_digest(provided_key, expected_key)

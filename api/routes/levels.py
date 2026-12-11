@@ -15,7 +15,7 @@ from ..db import db
 from ..imgur import get_imgur_data
 from ..level_projection import creator_lookup_stages
 from api.models.level import LevelCreateRequest
-from api.utils import limiter, require_api_key
+from api.utils import limiter, require_api_key, has_api_key
 from api.models.level import LevelCreateRequest, LegalityUpdateRequest, ReviewUpdateRequest
 # ensure_account / _process_thumbnail live in the packs router. Importing them
 # here is safe (packs does not import levels, so there is no cycle) and reuses
@@ -39,12 +39,21 @@ def _is_valid_level_code(code: str) -> bool:
 
 @router.post("/batch")
 @limiter.limit("60/minute")
-async def get_levels_from_list(request: Request, codes: List[str] = Body(...)):
-    # Unchanged behaviour: hidden levels are excluded from this discovery-style
-    # batch lookup. (Pack playback that must include hidden levels uses the
-    # pack-scoped resolver GET /packs/{packId}/levels instead.)
+async def get_levels_from_list(
+    request: Request,
+    codes: List[str] = Body(...),
+    trusted: bool = Depends(has_api_key),
+):
+    # Hidden levels are excluded from this discovery-style batch lookup, unless
+    # the caller holds the API key: compuch.gg reads a tournament's secret
+    # stagelist this way (its organizers' hidden uploads, POST /levels/hidden,
+    # and the bot's Hidden Upload). Pack playback that must include hidden
+    # levels uses the pack-scoped resolver GET /packs/{packId}/levels instead.
+    match = {"code": {"$in": codes}}
+    if not trusted:
+        match["hidden"] = {"$ne": True}
     pipeline = [
-        {"$match": {"code": {"$in": codes}, "hidden": {"$ne": True}}},
+        {"$match": match},
         *creator_lookup_stages(),
     ]
     return await db.levels.aggregate(pipeline).to_list(length=len(codes))
@@ -359,3 +368,100 @@ async def create_level_from_game(
     }
     await db.levels.insert_one(level_doc)
     return {"code": code, "hidden": hidden, "created": True}
+
+HIDDEN_NAME_MAX = 100     # compuch.gg drops a longer name (adapters/lvlnet.py NAME_MAX)
+HIDDEN_AUTHOR_MAX = 40    # and a longer creator name (CREATOR_NAME_MAX)
+
+
+@router.post("/hidden", dependencies=[Depends(require_api_key)])
+@limiter.limit("30/minute")
+async def create_hidden_level(
+    request: Request,
+    code: str = Form(..., description="9-char XXXX-YYYY level code"),
+    name: str = Form(...),
+    author_name: str = Form(..., description="the level's author, as shown"),
+    creator_id: Optional[str] = Form(None, description="the author's Discord ID, when known"),
+    mode: str = Form("party"),
+    thumbnail: Optional[UploadFile] = File(None),
+):
+    """An organizer's hidden upload of a tournament stage, from compuch.gg's stagelist page.
+
+    The level is stored hidden, so it stays out of every list (GET /levels/,
+    /levels/random, the public /levels/batch) and the forum, while compuch.gg,
+    which holds the API key, reads it through /levels/batch for the event's
+    secret stagelist. `author_name` is the author shown; with `creator_id` the
+    level is credited to that Discord user as a bot upload is (and a users
+    record is seeded with the name if LVLNet has none yet).
+
+    Uploading a code again updates its name, author and thumbnail while it is
+    still hidden. A code that is already public is refused (409): it is no
+    secret. So is a level a player uploaded from the game: it is theirs.
+    """
+    code = code.strip().upper()
+    if not _is_valid_level_code(code):
+        raise HTTPException(400, "code must be a 9-char XXXX-YYYY level code")
+    mode_l = mode.strip().lower()
+    if mode_l not in VALID_MODES:
+        raise HTTPException(400, f"mode must be one of {VALID_MODES}")
+    name = name.strip()
+    if not name or len(name) > HIDDEN_NAME_MAX:
+        raise HTTPException(400, f"name must be 1 to {HIDDEN_NAME_MAX} characters")
+    author_name = author_name.strip()
+    if not author_name or len(author_name) > HIDDEN_AUTHOR_MAX:
+        raise HTTPException(400, f"author_name must be 1 to {HIDDEN_AUTHOR_MAX} characters")
+    discord_id = None
+    if creator_id is not None and creator_id.strip():
+        creator_id = creator_id.strip()
+        if not creator_id.isdigit() or not 17 <= len(creator_id) <= 20:
+            raise HTTPException(400, "creator_id must be a Discord ID")
+        discord_id = int(creator_id)
+
+    thumbnail_doc = None
+    if thumbnail is not None:
+        thumbnail_doc = await _process_thumbnail(thumbnail)
+
+    existing = await db.levels.find_one(
+        {"code": code}, {"_id": 0, "hidden": 1, "author_gsid": 1}
+    )
+    if existing is not None and not existing.get("hidden"):
+        raise HTTPException(409, "This level is already public on LVLNet, so it is not secret")
+    if existing is not None and existing.get("author_gsid"):
+        raise HTTPException(409, "A player uploaded this level from the game; add it by its code")
+
+    if discord_id is not None:
+        # The bot keeps Discord's current display name here; never overwrite it.
+        await db.users.update_one(
+            {"discord_id": discord_id},
+            {"$setOnInsert": {"discord_id": discord_id, "username": author_name}},
+            upsert=True,
+        )
+
+    fields = {
+        "name": name,
+        "mode": mode_l,
+        "creators": [discord_id] if discord_id is not None else [],
+        "hidden": True,
+    }
+    if thumbnail_doc is not None:
+        fields["thumbnail"] = thumbnail_doc
+
+    if existing is not None:
+        update = {"$set": fields}
+        if discord_id is None:
+            update["$set"]["author_name"] = author_name
+        else:
+            update["$unset"] = {"author_name": ""}
+        await db.levels.update_one({"code": code}, update)
+        return {"code": code, "hidden": True, "created": False}
+
+    level_doc = {
+        "code": code,
+        "imgur_url": "",
+        "tournament_legal": False,  # arbiters decide, as for every upload
+        "uploaded_by": "compuch.gg",
+        **fields,
+    }
+    if discord_id is None:
+        level_doc["author_name"] = author_name
+    await db.levels.insert_one(level_doc)
+    return {"code": code, "hidden": True, "created": True}

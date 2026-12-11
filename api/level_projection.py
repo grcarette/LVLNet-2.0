@@ -18,6 +18,9 @@ def creator_lookup_stages() -> list:
         `author_name` as a single {id, username} entry, so a game-created level
         still shows a human creator name without a Discord account.
 
+    A third kind, an organizer's hidden upload credited by name only, gives
+    {id: null, username: author_name}.
+
     `hidden` and `thumbnailUrl` are *additive* fields; older clients that don't
     map them simply ignore them. These stages do NOT filter on `hidden` — each
     caller adds its own $match (e.g. the discovery endpoints keep excluding
@@ -72,7 +75,16 @@ def creator_lookup_stages() -> list:
                                         },
                                     }
                                 ],
-                                [],
+                                # A named author without a gsid or a Discord ID: an
+                                # organizer's hidden upload (POST /levels/hidden) whose
+                                # author has no Discord account the site knows.
+                                {
+                                    "$cond": [
+                                        {"$ifNull": ["$author_name", False]},
+                                        [{"id": None, "username": "$author_name"}],
+                                        [],
+                                    ]
+                                },
                             ]
                         },
                     ]
