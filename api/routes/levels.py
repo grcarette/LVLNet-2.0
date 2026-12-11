@@ -394,8 +394,9 @@ async def create_hidden_level(
     record is seeded with the name if LVLNet has none yet).
 
     Uploading a code again updates its name, author and thumbnail while it is
-    still hidden. A code that is already public is refused (409): it is no
-    secret. So is a level a player uploaded from the game: it is theirs.
+    still hidden. A code that is already public is refused (409, detail
+    {reason: "public", message}): it is no secret. So is a level a player
+    uploaded from the game (reason "from_game"): it is theirs. Bad input is 400.
     """
     code = code.strip().upper()
     if not _is_valid_level_code(code):
@@ -424,9 +425,15 @@ async def create_hidden_level(
         {"code": code}, {"_id": 0, "hidden": 1, "author_gsid": 1}
     )
     if existing is not None and not existing.get("hidden"):
-        raise HTTPException(409, "This level is already public on LVLNet, so it is not secret")
+        raise HTTPException(409, {
+            "reason": "public",
+            "message": "This level is already public on LVLNet, so it is not secret",
+        })
     if existing is not None and existing.get("author_gsid"):
-        raise HTTPException(409, "A player uploaded this level from the game; add it by its code")
+        raise HTTPException(409, {
+            "reason": "from_game",
+            "message": "A player uploaded this level from the game; add it by its code",
+        })
 
     if discord_id is not None:
         # The bot keeps Discord's current display name here; never overwrite it.
