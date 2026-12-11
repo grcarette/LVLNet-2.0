@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import List
+from typing import List, Optional
 
 class Level(BaseModel):
     code: str
@@ -20,3 +20,12 @@ class LegalityUpdateRequest(BaseModel):
 
 class ReviewUpdateRequest(BaseModel):
     under_review: bool
+
+
+class HiddenLevelRequest(BaseModel):
+    """POST /levels/hidden (compuch.gg's organizer uploads): a bot upload's Imgur link,
+    plus the author shown by name, and their Discord ID when known."""
+    imgur_url: str
+    author_name: str
+    creator_id: Optional[str] = None
+    mode: str = "party"

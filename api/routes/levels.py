@@ -16,7 +16,9 @@ from ..imgur import get_imgur_data
 from ..level_projection import creator_lookup_stages
 from api.models.level import LevelCreateRequest
 from api.utils import limiter, require_api_key, has_api_key
-from api.models.level import LevelCreateRequest, LegalityUpdateRequest, ReviewUpdateRequest
+from api.models.level import (
+    LevelCreateRequest, LegalityUpdateRequest, ReviewUpdateRequest, HiddenLevelRequest,
+)
 # ensure_account / _process_thumbnail live in the packs router. Importing them
 # here is safe (packs does not import levels, so there is no cycle) and reuses
 # the exact same account-seeding and thumbnail validate/downscale/PNG pipeline.
@@ -375,51 +377,55 @@ HIDDEN_AUTHOR_MAX = 40    # and a longer creator name (CREATOR_NAME_MAX)
 
 @router.post("/hidden", dependencies=[Depends(require_api_key)])
 @limiter.limit("30/minute")
-async def create_hidden_level(
-    request: Request,
-    code: str = Form(..., description="9-char XXXX-YYYY level code"),
-    name: str = Form(...),
-    author_name: str = Form(..., description="the level's author, as shown"),
-    creator_id: Optional[str] = Form(None, description="the author's Discord ID, when known"),
-    mode: str = Form("party"),
-    thumbnail: Optional[UploadFile] = File(None),
-):
+async def create_hidden_level(request: Request, body: HiddenLevelRequest):
     """An organizer's hidden upload of a tournament stage, from compuch.gg's stagelist page.
+
+    It works as a bot upload does (POST /levels/): the Imgur link's title is the
+    level's name and its description the code. The one addition is the author:
+    `author_name` is the author shown, since the uploader (an organizer) is not
+    the author; with `creator_id` the level is credited to that Discord user as
+    a bot upload is (and a users record is seeded with the name if LVLNet has
+    none yet).
 
     The level is stored hidden, so it stays out of every list (GET /levels/,
     /levels/random, the public /levels/batch) and the forum, while compuch.gg,
     which holds the API key, reads it through /levels/batch for the event's
-    secret stagelist. `author_name` is the author shown; with `creator_id` the
-    level is credited to that Discord user as a bot upload is (and a users
-    record is seeded with the name if LVLNet has none yet).
+    secret stagelist.
 
-    Uploading a code again updates its name, author and thumbnail while it is
-    still hidden. A code that is already public is refused (409, detail
-    {reason: "public", message}): it is no secret. So is a level a player
-    uploaded from the game (reason "from_game"): it is theirs. Bad input is 400.
+    Uploading the same level again updates its Imgur link, name and author while
+    it is still hidden. A level that is already public is refused (409, detail
+    {reason: "public", code, message}): it is no secret. So is a level a player
+    uploaded from the game (reason "from_game"): it is theirs. An Imgur link that
+    does not resolve, or whose description is not a level code, is a 400
+    {reason: "imgur", message}; other bad input is a 400 with a text detail.
     """
-    code = code.strip().upper()
-    if not _is_valid_level_code(code):
-        raise HTTPException(400, "code must be a 9-char XXXX-YYYY level code")
-    mode_l = mode.strip().lower()
+    mode_l = body.mode.strip().lower()
     if mode_l not in VALID_MODES:
         raise HTTPException(400, f"mode must be one of {VALID_MODES}")
-    name = name.strip()
-    if not name or len(name) > HIDDEN_NAME_MAX:
-        raise HTTPException(400, f"name must be 1 to {HIDDEN_NAME_MAX} characters")
-    author_name = author_name.strip()
+    author_name = body.author_name.strip()
     if not author_name or len(author_name) > HIDDEN_AUTHOR_MAX:
         raise HTTPException(400, f"author_name must be 1 to {HIDDEN_AUTHOR_MAX} characters")
     discord_id = None
-    if creator_id is not None and creator_id.strip():
-        creator_id = creator_id.strip()
+    if body.creator_id is not None and body.creator_id.strip():
+        creator_id = body.creator_id.strip()
         if not creator_id.isdigit() or not 17 <= len(creator_id) <= 20:
             raise HTTPException(400, "creator_id must be a Discord ID")
         discord_id = int(creator_id)
 
-    thumbnail_doc = None
-    if thumbnail is not None:
-        thumbnail_doc = await _process_thumbnail(thumbnail)
+    imgur_url = body.imgur_url.strip()
+    imgur_data = await get_imgur_data(imgur_url)
+    if not imgur_data:
+        raise HTTPException(400, {
+            "reason": "imgur",
+            "message": "Could not resolve the Imgur link",
+        })
+    code = imgur_data["code"].strip().upper()
+    if not _is_valid_level_code(code):
+        raise HTTPException(400, {
+            "reason": "imgur",
+            "message": "The Imgur post's description is not a level code",
+        })
+    name = (imgur_data["title"] or "Untitled").strip()[:HIDDEN_NAME_MAX] or "Untitled"
 
     existing = await db.levels.find_one(
         {"code": code}, {"_id": 0, "hidden": 1, "author_gsid": 1}
@@ -427,11 +433,13 @@ async def create_hidden_level(
     if existing is not None and not existing.get("hidden"):
         raise HTTPException(409, {
             "reason": "public",
+            "code": code,
             "message": "This level is already public on LVLNet, so it is not secret",
         })
     if existing is not None and existing.get("author_gsid"):
         raise HTTPException(409, {
             "reason": "from_game",
+            "code": code,
             "message": "A player uploaded this level from the game; add it by its code",
         })
 
@@ -444,13 +452,12 @@ async def create_hidden_level(
         )
 
     fields = {
+        "imgur_url": imgur_url,
         "name": name,
         "mode": mode_l,
         "creators": [discord_id] if discord_id is not None else [],
         "hidden": True,
     }
-    if thumbnail_doc is not None:
-        fields["thumbnail"] = thumbnail_doc
 
     if existing is not None:
         update = {"$set": fields}
@@ -459,11 +466,10 @@ async def create_hidden_level(
         else:
             update["$unset"] = {"author_name": ""}
         await db.levels.update_one({"code": code}, update)
-        return {"code": code, "hidden": True, "created": False}
+        return {"code": code, "name": name, "hidden": True, "created": False}
 
     level_doc = {
         "code": code,
-        "imgur_url": "",
         "tournament_legal": False,  # arbiters decide, as for every upload
         "uploaded_by": "compuch.gg",
         **fields,
@@ -471,4 +477,4 @@ async def create_hidden_level(
     if discord_id is None:
         level_doc["author_name"] = author_name
     await db.levels.insert_one(level_doc)
-    return {"code": code, "hidden": True, "created": True}
+    return {"code": code, "name": name, "hidden": True, "created": True}
