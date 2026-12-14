@@ -10,7 +10,9 @@ ghost_wrs). A replaced file is deleted unless the history or another board still
 
 The file (.uchghost, CompUCH Features/Ghosts/GhostFile.cs) is checked before it is kept: its header must
 name the same level, players, board and time as the upload and the session's player, its body must inflate,
-and its samples must last about as long as the time (a ghost is evidence for a record, not proof).
+and its samples up to the flag must last about as long as the time (a ghost is evidence for a record, not
+proof). After the flag the recorder keeps the victory dance until the scoreboard: the header's "after" says
+how long, at most MAX_AFTER seconds.
 
 Files live in Mongo (ghost_blobs, _id = sha256); object storage such as R2 can take over behind _store,
 _load and _drop without the client noticing.
@@ -42,6 +44,7 @@ MAX_BODY = 8 * 1024 * 1024
 MAX_LIST = 1000
 # The recorder samples about 30 times a second and adds the run's final pose at the game's time.
 DURATION_SLACK = 0.5
+MAX_AFTER = 5.0   # the dance after the flag (the game's DanceTime, then the scoreboard)
 
 
 def _code(raw: str) -> str:
@@ -205,6 +208,7 @@ async def post_ghost(request: Request, body: GhostUpload, gsid: str = Depends(re
         h_players = int(float(header.get("players", "0")))
         h_seconds = float(header.get("seconds", "nan"))
         h_coins = header.get("allCoins", "0") in ("1", "1.0", "true")
+        h_after = float(header.get("after", "0") or 0)
     except (ValueError, HTTPException):
         raise HTTPException(422, "the ghost's header is incomplete")
     if h_code != code or h_players != body.players or not abs(h_seconds - body.seconds) < 0.002:
@@ -213,8 +217,10 @@ async def post_ghost(request: Request, body: GhostUpload, gsid: str = Depends(re
         raise HTTPException(422, "an all-coins ghost must have every coin")
     if header.get("gsid") and header["gsid"] != gsid:
         raise HTTPException(422, "the ghost was recorded by another player")
-    if abs(duration - body.seconds) > DURATION_SLACK:
-        raise HTTPException(422, f"the ghost lasts {duration:.2f} s, not {body.seconds:.2f} s")
+    if not 0 <= h_after <= MAX_AFTER:
+        raise HTTPException(422, "the ghost's dance after the flag is too long")
+    if abs(duration - h_after - body.seconds) > DURATION_SLACK:
+        raise HTTPException(422, f"the ghost's run lasts {duration - h_after:.2f} s, not {body.seconds:.2f} s")
 
     h = hashlib.sha256(data).hexdigest()
     key = {"code": code, "players": body.players, "board": body.board, "gsid": gsid}
