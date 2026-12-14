@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -5,6 +6,7 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 from api.routes.auth import router as auth_router
+from api.routes.difficulty import router as difficulty_router
 from api.routes.drafts import router as drafts_router
 from api.routes.packs import router as packs_router
 from api.routes.levels import router as levels_router
@@ -12,6 +14,7 @@ from api.routes.times import router as times_router
 from api.routes.versions import router as versions_router
 from api.utils import limiter
 from api.db import db
+from api.difficulty import nightly as difficulty_nightly
 
 
 @asynccontextmanager
@@ -79,9 +82,19 @@ async def lifespan(app: FastAPI):
         await db.packs.create_index(
             [("deleted", 1), ("author", 1), ("created_at", -1)], name="packs_mylevels"
         )
+
+        # --- Map difficulty (api/difficulty.py) ---
+        # A client may resend a batch: one row per (player, visit id).
+        await db.tries.create_index([("gsid", 1), ("visit_id", 1)], name="tries_visit", unique=True)
+        await db.tries.create_index([("players", 1)], name="tries_players")
+        await db.level_difficulty.create_index([("code", 1), ("players", 1)], name="difficulty_code", unique=True)
+        await db.level_difficulty.create_index([("players", 1), ("rated", 1), ("b", 1)], name="difficulty_skill")
+        await db.player_skill.create_index([("gsid", 1)], name="skill_gsid", unique=True)
     except Exception:
         pass
+    fitter = asyncio.create_task(difficulty_nightly())
     yield
+    fitter.cancel()
 
 
 app = FastAPI(title="LVLNet API", lifespan=lifespan)
@@ -92,6 +105,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # /auth/steam must be reachable at exactly that path (no extra prefix): every
 # route the client calls is unprefixed.
 app.include_router(auth_router)
+app.include_router(difficulty_router)
 app.include_router(levels_router)
 # drafts BEFORE packs: both live under /packs, and packs' GET /packs/{pack_id}
 # would otherwise capture /packs/drafts.
