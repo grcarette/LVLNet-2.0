@@ -95,13 +95,13 @@ async def register_or_verify_secret(gsid: str, secret: str) -> bool:
 # gsid, sub, steam, iat, exp} and of its HMAC-SHA256 with COMPUCH_TICKET_KEY, the key compuch.gg
 # signs with (its LVLNET_TICKET_KEY). It lasts 5 minutes.
 #
-# compuch.gg can't check a gsid either, so a ticket is a claim, kept first-come as secrets are: a
-# gsid belongs to whoever claimed it first, a mod secret or a compuch.gg account
-# (`compuch_claims`, one per gsid). A ticket for a gsid that a secret claimed first is refused
-# unless it comes with that secret (the player proving both once); a gsid another compuch.gg
-# account claimed is refused. A ticket may bring the game's secret: a gsid with none registers
-# it, so the player's other mods (UCHMapPacks) log in with the same one and nobody else can
-# claim the secret's place.
+# compuch.gg can't check a gsid either, so a ticket is a claim, kept first-come: a gsid belongs
+# to the first compuch.gg account that claims it (`compuch_claims`, one per gsid), from any PC,
+# whatever mod secret logged in with it before (the CompUCH owner, 2026-12-14: tie it to the
+# compuch.gg account, no secrets). A ticket for a gsid another account holds is refused. compuch.gg's
+# admins move or free a claim with the API key (PUT / DELETE /auth/compuch/claims/{gsid}), which
+# also ends the gsid's open sessions. The mod-secret login (POST /auth/login) is unchanged for the
+# other mods, and secrets play no part here.
 
 TICKET_MAX = 2048
 
@@ -142,29 +142,12 @@ def verify_compuch_ticket(ticket: str) -> dict:
     return payload
 
 
-async def claim_for_compuch(gsid: str, user: str, steam: str, secret: str) -> tuple[bool, str]:
+async def claim_for_compuch(gsid: str, user: str, steam: str) -> bool:
     """First-come claim of `gsid` by compuch.gg account `user` (see above). Returns whether this
-    call made the claim, and what became of `secret`: "registered" (the gsid had none), "verified"
-    (it is the gsid's), "other" (the gsid holds another; this one is not kept) or "none" (none
-    sent, or not a plausible secret). Raises 401 {reason: "secret"} for a gsid a secret claimed
-    first and {reason: "compuch"} for one another compuch.gg account claimed."""
-    plausible = MIN_SECRET_LENGTH <= len(secret) <= MAX_SECRET_LENGTH
-    stored = await db.client_secrets.find_one({"gsid": gsid})
-    matches = (
-        stored is not None
-        and plausible
-        and secrets.compare_digest(stored["secret_hash"], _hash_secret(secret))
-    )
+    call made the claim; raises 401 {reason: "compuch"} when another compuch.gg account holds it."""
     claim = await db.compuch_claims.find_one({"gsid": gsid})
     claimed = False
     if claim is None:
-        if stored is not None and not matches:
-            logger.warning("compuch.gg claim of gsid %s refused: a secret claimed it first", gsid)
-            raise _refused(
-                "secret",
-                "This game account was claimed by a mod's LVLNet login first. "
-                "Log in once with that mod's secret to add your compuch.gg account.",
-            )
         try:
             await db.compuch_claims.insert_one(
                 {"gsid": gsid, "user": user, "steam": steam, "created_at": _utcnow()}
@@ -175,17 +158,32 @@ async def claim_for_compuch(gsid: str, user: str, steam: str, secret: str) -> tu
             claim = await db.compuch_claims.find_one({"gsid": gsid})
     if claim is not None and claim["user"] != user:
         logger.warning("compuch.gg claim of gsid %s refused: another account holds it", gsid)
-        raise _refused("compuch", "Another compuch.gg account claimed this game account first.")
+        raise _refused(
+            "compuch",
+            "Another compuch.gg account holds this game account. A compuch.gg admin can move it.",
+        )
+    return claimed
 
-    if not plausible:
-        return claimed, "none"
-    if stored is None:
-        try:
-            registered = await register_or_verify_secret(gsid, secret)
-        except HTTPException:
-            return claimed, "other"  # a concurrent first login won the gsid's secret
-        return claimed, "registered" if registered else "verified"
-    return claimed, "verified" if matches else "other"
+
+async def set_compuch_claim(gsid: str, user: str | None, steam: str = "") -> bool:
+    """An admin's move (user given) or release (None) of a gsid's claim; either ends the gsid's
+    open sessions, so the old holder's token stops working at once. Returns whether a claim
+    existed before."""
+    before = await db.compuch_claims.find_one({"gsid": gsid})
+    if user is None:
+        await db.compuch_claims.delete_one({"gsid": gsid})
+    else:
+        await db.compuch_claims.update_one(
+            {"gsid": gsid},
+            {
+                "$set": {"user": user, "steam": steam, "moved_at": _utcnow()},
+                "$setOnInsert": {"gsid": gsid, "created_at": _utcnow()},
+            },
+            upsert=True,
+        )
+    await db.sessions.delete_many({"gsid": gsid})
+    logger.info("gsid %s claim %s by a compuch.gg admin", gsid, "moved" if user else "freed")
+    return before is not None
 
 
 async def create_session(gsid: str, client_version: str = "") -> str:

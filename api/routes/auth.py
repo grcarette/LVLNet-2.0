@@ -1,13 +1,15 @@
 import logging
 
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from pydantic import BaseModel, Field
 
-from api.utils import limiter
+from api.utils import limiter, require_api_key
 from ..auth import (
     SESSION_TTL_SECONDS,
     claim_for_compuch,
     create_session,
     register_or_verify_secret,
+    set_compuch_claim,
     verify_compuch_ticket,
 )
 from .packs import ensure_account
@@ -65,23 +67,20 @@ async def compuch_login(
     secret: str = Form(""),
     clientVersion: str = Form(""),
 ):
-    """Log in with a compuch.gg ticket in place of a secret (api/auth.py tells the rules).
+    """Log in with a compuch.gg ticket (api/auth.py tells the rules): the compuch.gg account is
+    the login, no secret.
 
-    Form fields: `ticket` (from compuch.gg's POST /api/game/v1/lvlnet/ticket), optionally the
-    game's `secret` (registered when the gsid has none) and `clientVersion`.
+    Form fields: `ticket` (from compuch.gg's POST /api/game/v1/lvlnet/ticket) and
+    `clientVersion`. A `secret` older clients send is ignored.
 
     Responses:
-      200 -> {"token", "expiresIn", "gsid", "claimed": bool, "secret": "registered" | "verified"
-             | "other" | "none"}
-      401 -> {"detail": {"reason": "ticket" | "secret" | "compuch", "message"}} (permanent for
-             this ticket and secret)
+      200 -> {"token", "expiresIn", "gsid", "claimed": bool}
+      401 -> {"detail": {"reason": "ticket" | "compuch", "message"}} (permanent for this ticket)
       503 -> compuch.gg logins are off (no COMPUCH_TICKET_KEY)
     """
     payload = verify_compuch_ticket(ticket)
     gsid = payload["gsid"]
-    claimed, secret_state = await claim_for_compuch(
-        gsid, payload["sub"], str(payload.get("steam", "")), secret.strip()
-    )
+    claimed = await claim_for_compuch(gsid, payload["sub"], str(payload.get("steam", "")))
     await ensure_account(gsid)
     token = await create_session(gsid, clientVersion.strip())
     logger.info("issued session for gsid %s (compuch.gg)", gsid)
@@ -90,8 +89,33 @@ async def compuch_login(
         "expiresIn": SESSION_TTL_SECONDS,
         "gsid": gsid,
         "claimed": claimed,
-        "secret": secret_state,
     }
+
+
+class ClaimMove(BaseModel):
+    user: str = Field(min_length=1, max_length=64)
+    steam: str = Field("", max_length=32)
+
+
+@router.put("/compuch/claims/{gsid}", dependencies=[Depends(require_api_key)])
+async def move_compuch_claim(gsid: str, body: ClaimMove):
+    """compuch.gg's admins (the API key): give `gsid` to compuch.gg account `user`, ending its
+    open sessions. 200 {"gsid", "user", "existed": bool}."""
+    gsid = gsid.strip()
+    if not gsid or len(gsid) > 64:
+        raise HTTPException(400, "bad gsid")
+    existed = await set_compuch_claim(gsid, body.user, body.steam)
+    return {"gsid": gsid, "user": body.user, "existed": existed}
+
+
+@router.delete("/compuch/claims/{gsid}", dependencies=[Depends(require_api_key)])
+async def free_compuch_claim(gsid: str):
+    """compuch.gg's admins (the API key): free `gsid`, so the next compuch.gg account to log in
+    with it claims it; its open sessions end. 200 {"gsid", "existed": bool}."""
+    gsid = gsid.strip()
+    if not gsid or len(gsid) > 64:
+        raise HTTPException(400, "bad gsid")
+    return {"gsid": gsid, "existed": await set_compuch_claim(gsid, None)}
 
 
 @router.post("/steam")
