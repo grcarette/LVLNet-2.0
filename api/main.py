@@ -9,6 +9,7 @@ from api.routes.auth import router as auth_router
 from api.routes.difficulty import router as difficulty_router
 from api.routes.drafts import router as drafts_router
 from api.routes.ghosts import router as ghosts_router
+from api.routes.wr import router as wr_router
 from api.routes.packs import router as packs_router
 from api.routes.levels import router as levels_router
 from api.routes.times import router as times_router
@@ -99,6 +100,12 @@ async def lifespan(app: FastAPI):
         await db.ghosts.create_index([("hash", 1)], name="ghosts_hash")
         await db.ghost_wrs.create_index([("code", 1), ("players", 1), ("board", 1), ("at", 1)], name="ghost_wrs_level")
         await db.ghost_wrs.create_index([("hash", 1)], name="ghost_wrs_hash")
+
+        # --- WR notifications (api/routes/wr.py) ---
+        # One row per record (a resent report is the same row); a player's tracked levels by gsid.
+        await db.wr_events.create_index([("code", 1), ("players", 1), ("board", 1), ("gsid", 1), ("seconds", 1)], name="wr_events_record", unique=True)
+        await db.wr_events.create_index([("code", 1), ("at", -1)], name="wr_events_level")
+        await db.wr_track.create_index([("gsid", 1), ("code", 1), ("players", 1)], name="wr_track_player", unique=True)
     except Exception:
         pass
     fitter = asyncio.create_task(difficulty_nightly())
@@ -116,6 +123,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.include_router(auth_router)
 app.include_router(difficulty_router)
 app.include_router(ghosts_router)
+app.include_router(wr_router)
 app.include_router(levels_router)
 # drafts BEFORE packs: both live under /packs, and packs' GET /packs/{pack_id}
 # would otherwise capture /packs/drafts.
