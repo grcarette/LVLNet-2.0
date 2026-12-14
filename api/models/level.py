@@ -1,3 +1,4 @@
+from datetime import datetime
 from pydantic import BaseModel
 from typing import List, Optional
 
@@ -20,6 +21,15 @@ class LegalityUpdateRequest(BaseModel):
 
 class ReviewUpdateRequest(BaseModel):
     under_review: bool
+
+
+class CreatorLevelsRequest(BaseModel):
+    """POST /levels/by-creators (compuch.gg's follows feed): the creators one player follows, by
+    either identity LVLNet knows them by, and the oldest upload time wanted."""
+    gsids: List[str] = []
+    discord_ids: List[int] = []
+    since: Optional[datetime] = None
+    limit: int = 50
 
 
 class HiddenLevelRequest(BaseModel):

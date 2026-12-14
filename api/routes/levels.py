@@ -18,7 +18,10 @@ from api.models.level import LevelCreateRequest
 from api.utils import limiter, require_api_key, has_api_key
 from api.models.level import (
     LevelCreateRequest, LegalityUpdateRequest, ReviewUpdateRequest, HiddenLevelRequest,
+    CreatorLevelsRequest,
 )
+from bson import ObjectId
+from datetime import timezone
 # ensure_account / _process_thumbnail live in the packs router. Importing them
 # here is safe (packs does not import levels, so there is no cycle) and reuses
 # the exact same account-seeding and thumbnail validate/downscale/PNG pipeline.
@@ -82,6 +85,49 @@ async def get_levels_by_user(request: Request, gsid: str):
         *creator_lookup_stages(),
     ]
     return await db.levels.aggregate(pipeline).to_list(length=None)
+
+
+MAX_FOLLOWED_IDS = 500
+MAX_CREATOR_LEVELS = 200
+
+
+@router.post("/by-creators", dependencies=[Depends(require_api_key)])
+@limiter.limit("120/minute")
+async def get_levels_by_creators(request: Request, body: CreatorLevelsRequest):
+    """The newest listed levels by any of these creators: compuch.gg's follows feed (a player's
+    followed creators, each by their gsid for game uploads and their Discord ID for bot uploads).
+
+    Levels carry no date of their own, so `created` is the document's ObjectId time: when LVLNet
+    first stored the level. Hidden levels are left out, as in every discovery read. Newest first;
+    `since` (exclusive) keeps only later ones. Behind the API key: the site asks for its players."""
+    gsids = [g.strip() for g in body.gsids if g and g.strip()]
+    discord_ids = list(body.discord_ids)
+    if len(gsids) + len(discord_ids) > MAX_FOLLOWED_IDS:
+        raise HTTPException(400, f"at most {MAX_FOLLOWED_IDS} creator ids")
+    limit = max(1, min(body.limit, MAX_CREATOR_LEVELS))
+    who = []
+    if gsids:
+        who.append({"author_gsid": {"$in": gsids}})
+    if discord_ids:
+        who.append({"creators": {"$in": discord_ids}})
+    if not who:
+        return []
+    match = {"hidden": {"$ne": True}, "$or": who}
+    if body.since is not None:
+        since = body.since if body.since.tzinfo else body.since.replace(tzinfo=timezone.utc)
+        match["_id"] = {"$gt": ObjectId.from_datetime(since)}
+    found = await db.levels.find(match, {"_id": 1, "code": 1}).sort("_id", -1).limit(limit).to_list(length=limit)
+    if not found:
+        return []
+    created = {d["code"]: d["_id"].generation_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") for d in found}
+    rows = await db.levels.aggregate([
+        {"$match": {"code": {"$in": list(created)}}},
+        *creator_lookup_stages(),
+    ]).to_list(length=len(created))
+    for r in rows:
+        r["created"] = created.get(r["code"])
+    rows.sort(key=lambda r: r["created"] or "", reverse=True)
+    return rows
 
 
 @router.get("/{code}")

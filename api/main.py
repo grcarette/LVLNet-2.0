@@ -69,6 +69,10 @@ async def lifespan(app: FastAPI):
             [("gsid", 1)], name="compuch_claim_gsid", unique=True
         )
 
+        # --- Follows feed (POST /levels/by-creators): a creator's levels, newest first ---
+        await db.levels.create_index([("author_gsid", 1), ("_id", -1)], name="levels_by_gsid", sparse=True)
+        await db.levels.create_index([("creators", 1), ("_id", -1)], name="levels_by_discord")
+
         # --- Drafts: author listing path ---
         await db.pack_drafts.create_index(
             [("author", 1), ("updated_at", -1)], name="drafts_by_author"
