@@ -3,7 +3,8 @@
   POST /wr                        (session) "my run is the level's new world record" (the game's own reply said so)
   PUT  /wr/track                  (session) this player's choice for a level: off, mine (my WR beaten) or every
   GET  /wr/track?code=&players=   (session) that choice
-  GET  /wr/notifications          (session) new records on the levels this player tracks, newest first
+  GET  /wr/notifications          (session) new records on the levels this player tracks, newest first, and
+                                  the player's choices (so the client asks once, when the computer opens)
 
 Who gets one: "every" lists every record on the level set after the choice was made; "mine" only those that
 took the record from this player, so after someone beats it, only the first notifies, and it re-arms once
@@ -141,7 +142,8 @@ async def _ghost(e) -> Optional[str]:
 @router.get("/wr/notifications")
 @limiter.limit("60/minute")
 async def notifications(request: Request, gsid: str = Depends(require_session)):
-    """The new records on this player's tracked levels, newest first (the last 90 days, at most 100)."""
+    """The new records on this player's tracked levels, newest first (the last 90 days, at most 100), and
+    every level the player tracks."""
     now = datetime.now(timezone.utc)
     tracks = {}
     async for t in db.wr_track.find({"gsid": gsid}):
@@ -169,4 +171,5 @@ async def notifications(request: Request, gsid: str = Depends(require_session)):
             })
             if len(out) >= MAX_LIST:
                 break
-    return {"now": _unix(now), "tracked": len(tracks), "notifications": out}
+    listed = [{"code": c, "players": p, "mode": t["mode"]} for (c, p), t in sorted(tracks.items())]
+    return {"now": _unix(now), "tracked": len(tracks), "tracks": listed, "notifications": out}
