@@ -5,8 +5,10 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from api.utils import limiter
 from ..auth import (
     SESSION_TTL_SECONDS,
+    claim_for_compuch,
     create_session,
     register_or_verify_secret,
+    verify_compuch_ticket,
 )
 from .packs import ensure_account
 
@@ -53,6 +55,43 @@ async def login(
         "first registration" if registered else "verified",
     )
     return {"token": token, "expiresIn": SESSION_TTL_SECONDS, "registered": registered}
+
+
+@router.post("/compuch")
+@limiter.limit("20/minute")
+async def compuch_login(
+    request: Request,
+    ticket: str = Form(...),
+    secret: str = Form(""),
+    clientVersion: str = Form(""),
+):
+    """Log in with a compuch.gg ticket in place of a secret (api/auth.py tells the rules).
+
+    Form fields: `ticket` (from compuch.gg's POST /api/game/v1/lvlnet/ticket), optionally the
+    game's `secret` (registered when the gsid has none) and `clientVersion`.
+
+    Responses:
+      200 -> {"token", "expiresIn", "gsid", "claimed": bool, "secret": "registered" | "verified"
+             | "other" | "none"}
+      401 -> {"detail": {"reason": "ticket" | "secret" | "compuch", "message"}} (permanent for
+             this ticket and secret)
+      503 -> compuch.gg logins are off (no COMPUCH_TICKET_KEY)
+    """
+    payload = verify_compuch_ticket(ticket)
+    gsid = payload["gsid"]
+    claimed, secret_state = await claim_for_compuch(
+        gsid, payload["sub"], str(payload.get("steam", "")), secret.strip()
+    )
+    await ensure_account(gsid)
+    token = await create_session(gsid, clientVersion.strip())
+    logger.info("issued session for gsid %s (compuch.gg)", gsid)
+    return {
+        "token": token,
+        "expiresIn": SESSION_TTL_SECONDS,
+        "gsid": gsid,
+        "claimed": claimed,
+        "secret": secret_state,
+    }
 
 
 @router.post("/steam")

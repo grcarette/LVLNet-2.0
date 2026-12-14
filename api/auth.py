@@ -1,6 +1,11 @@
+import base64
 import hashlib
+import hmac
+import json
 import logging
+import os
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, Request
@@ -80,6 +85,107 @@ async def register_or_verify_secret(gsid: str, secret: str) -> bool:
         logger.warning("secret mismatch for gsid %s", gsid)
         raise HTTPException(401, "Invalid credentials")
     return False
+
+
+# --- compuch.gg logins (POST /auth/compuch) ---
+#
+# A game linked to a compuch.gg account may log in with a short ticket from compuch.gg instead of
+# a mod secret: "compuch.gg account `sub` (Steam account `steam`) says it plays `gsid`". The
+# ticket is `<payload>.<mac>`, base64url without padding of the payload's JSON {aud: "lvlnet",
+# gsid, sub, steam, iat, exp} and of its HMAC-SHA256 with COMPUCH_TICKET_KEY, the key compuch.gg
+# signs with (its LVLNET_TICKET_KEY). It lasts 5 minutes.
+#
+# compuch.gg can't check a gsid either, so a ticket is a claim, kept first-come as secrets are: a
+# gsid belongs to whoever claimed it first, a mod secret or a compuch.gg account
+# (`compuch_claims`, one per gsid). A ticket for a gsid that a secret claimed first is refused
+# unless it comes with that secret (the player proving both once); a gsid another compuch.gg
+# account claimed is refused. A ticket may bring the game's secret: a gsid with none registers
+# it, so the player's other mods (UCHMapPacks) log in with the same one and nobody else can
+# claim the secret's place.
+
+TICKET_MAX = 2048
+
+
+def _b64url_decode(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _refused(reason: str, message: str) -> HTTPException:
+    return HTTPException(401, {"reason": reason, "message": message})
+
+
+def verify_compuch_ticket(ticket: str) -> dict:
+    """The payload of a valid, unexpired compuch.gg ticket. 503 without COMPUCH_TICKET_KEY,
+    401 {reason: "ticket"} for anything else."""
+    key = os.getenv("COMPUCH_TICKET_KEY", "")
+    if not key:
+        raise HTTPException(503, "compuch.gg logins are off")
+    ticket = ticket.strip()
+    body, dot, mac = ticket.partition(".")
+    if not dot or len(ticket) > TICKET_MAX:
+        raise _refused("ticket", "not a compuch.gg ticket")
+    digest = hmac.new(key.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).digest()
+    expected = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    if not secrets.compare_digest(mac.encode("utf-8"), expected.encode("ascii")):
+        raise _refused("ticket", "the ticket's signature is wrong")
+    try:
+        payload = json.loads(_b64url_decode(body))
+    except ValueError:
+        raise _refused("ticket", "not a compuch.gg ticket")
+    if not isinstance(payload, dict) or payload.get("aud") != "lvlnet":
+        raise _refused("ticket", "the ticket is not for LVLNet")
+    gsid, sub, exp = payload.get("gsid"), payload.get("sub"), payload.get("exp")
+    if not isinstance(gsid, str) or not gsid or not isinstance(sub, str) or not sub:
+        raise _refused("ticket", "the ticket names no player")
+    if not isinstance(exp, (int, float)) or exp < time.time():
+        raise _refused("ticket", "the ticket has expired")
+    return payload
+
+
+async def claim_for_compuch(gsid: str, user: str, steam: str, secret: str) -> tuple[bool, str]:
+    """First-come claim of `gsid` by compuch.gg account `user` (see above). Returns whether this
+    call made the claim, and what became of `secret`: "registered" (the gsid had none), "verified"
+    (it is the gsid's), "other" (the gsid holds another; this one is not kept) or "none" (none
+    sent, or not a plausible secret). Raises 401 {reason: "secret"} for a gsid a secret claimed
+    first and {reason: "compuch"} for one another compuch.gg account claimed."""
+    plausible = MIN_SECRET_LENGTH <= len(secret) <= MAX_SECRET_LENGTH
+    stored = await db.client_secrets.find_one({"gsid": gsid})
+    matches = (
+        stored is not None
+        and plausible
+        and secrets.compare_digest(stored["secret_hash"], _hash_secret(secret))
+    )
+    claim = await db.compuch_claims.find_one({"gsid": gsid})
+    claimed = False
+    if claim is None:
+        if stored is not None and not matches:
+            logger.warning("compuch.gg claim of gsid %s refused: a secret claimed it first", gsid)
+            raise _refused(
+                "secret",
+                "This game account was claimed by a mod's LVLNet login first. "
+                "Log in once with that mod's secret to add your compuch.gg account.",
+            )
+        try:
+            await db.compuch_claims.insert_one(
+                {"gsid": gsid, "user": user, "steam": steam, "created_at": _utcnow()}
+            )
+            claimed = True
+            logger.info("gsid %s claimed by a compuch.gg account", gsid)
+        except DuplicateKeyError:
+            claim = await db.compuch_claims.find_one({"gsid": gsid})
+    if claim is not None and claim["user"] != user:
+        logger.warning("compuch.gg claim of gsid %s refused: another account holds it", gsid)
+        raise _refused("compuch", "Another compuch.gg account claimed this game account first.")
+
+    if not plausible:
+        return claimed, "none"
+    if stored is None:
+        try:
+            registered = await register_or_verify_secret(gsid, secret)
+        except HTTPException:
+            return claimed, "other"  # a concurrent first login won the gsid's secret
+        return claimed, "registered" if registered else "verified"
+    return claimed, "verified" if matches else "other"
 
 
 async def create_session(gsid: str, client_version: str = "") -> str:

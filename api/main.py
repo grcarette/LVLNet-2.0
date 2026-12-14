@@ -64,6 +64,10 @@ async def lifespan(app: FastAPI):
         await db.client_secrets.create_index(
             [("gsid", 1)], name="client_secret_gsid", unique=True
         )
+        # A compuch.gg account's claim of a gsid (POST /auth/compuch): one per gsid, first wins.
+        await db.compuch_claims.create_index(
+            [("gsid", 1)], name="compuch_claim_gsid", unique=True
+        )
 
         # --- Drafts: author listing path ---
         await db.pack_drafts.create_index(
