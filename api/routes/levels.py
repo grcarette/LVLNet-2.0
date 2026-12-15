@@ -11,6 +11,7 @@ from fastapi import (
 )
 from typing import List, Optional
 
+from ..auth import enforce_gsid, require_session
 from ..db import db
 from ..imgur import get_imgur_data
 from ..level_projection import creator_lookup_stages
@@ -343,17 +344,21 @@ async def create_level_from_game(
     request: Request,
     code: str = Form(..., description="9-char XXXX-YYYY level code"),
     name: str = Form(...),
-    gsid: str = Form(..., description="author (game player) gsid"),
     mode: str = Form(..., description="party | challenge"),
+    gsid: str = Form("", description="optional: when sent it must be the session's gsid"),
     displayName: str = Form("", description="author display name to store/resolve"),
     hidden: bool = Form(False, description="true when the player uploaded 'unlisted'"),
     thumbnail: Optional[UploadFile] = File(None),
+    token_gsid: str = Depends(require_session),
 ):
-    """Register a level created in-game by code + gsid (no Imgur, no API key).
+    """Register a level created in-game by code (no Imgur, no API key).
 
     The game already has the level code and (optionally) a thumbnail, so unlike
-    POST /levels/ this takes them directly. The level is authored by `gsid` and
-    carries the player's display name for read-time resolution.
+    POST /levels/ this takes them directly. The author is the gsid of the
+    session (`Authorization: Bearer <token>` from POST /auth/login); a `gsid`
+    field that names someone else is a 401. Without a session anyone could
+    claim a level for any player. The level carries the player's display name
+    for read-time resolution.
 
     Idempotent re-register: if the code already exists AND is authored by the
     same gsid, this updates it (name / mode / hidden / thumbnail) instead of
@@ -374,9 +379,7 @@ async def create_level_from_game(
     if not name:
         raise HTTPException(400, "name must not be empty")
 
-    gsid = gsid.strip()
-    if not gsid:
-        raise HTTPException(400, "gsid is required")
+    gsid = enforce_gsid(token_gsid, gsid)
 
     display_name = (displayName or "").strip()
 
