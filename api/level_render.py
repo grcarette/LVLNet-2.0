@@ -1,18 +1,20 @@
 """Draw a level's picture from its file, without the game (api/levelrender/render.py).
 
 The renderer reads an art kit exported once from the game. The kit is game art, so it never goes in this
-repository: point LEVEL_RENDER_KIT at its folder, or LEVEL_RENDER_KIT_URL at a zip of it, which is downloaded
-once into a temporary folder. Without either, nothing is drawn and code submissions fail with a clear reason.
+repository and is never served: it is uploaded once into LVLNet's own database (PUT /render-kit with the API
+key, api/routes/render_kit.py; tools/upload_render_kit.py does it), and each start unpacks it into a temporary
+folder. LEVEL_RENDER_KIT, a folder that holds the kit, wins when set (local runs). Without a kit nothing is
+drawn and code submissions fail with a clear reason.
 
 The output matches the game's own Imgur screenshot (QuickSaver.GetCurrentSceneScreenshotHighRes at 50 px per
 world unit, at most 2048 px a side, JPG 95). Only Blank Level levels are drawn for now (95% of levels).
 """
 import asyncio
+import hashlib
 import io
 import os
 import tempfile
 import threading
-import urllib.request
 import zipfile
 import xml.etree.ElementTree as ET
 
@@ -21,8 +23,11 @@ from .levelrender import render as _render
 MAX_XML_BYTES = 8 * 1024 * 1024
 MAX_BLOCKS = 30000
 DRAWN_SCENES = ("BlankLevel",)
+MAX_KIT_ZIP_BYTES = 150 * 1024 * 1024
+MAX_KIT_UNPACKED_BYTES = 500 * 1024 * 1024
 
 _kit = None
+_stored_kit_dir = None        # the uploaded kit, unpacked (use_stored_kit)
 _kit_lock = threading.Lock()
 _render_lock = asyncio.Lock()
 
@@ -33,27 +38,54 @@ class RenderRefused(Exception):
 
 def _kit_dir():
     folder = os.getenv("LEVEL_RENDER_KIT", "").strip()
-    if folder:
-        return folder
-    url = os.getenv("LEVEL_RENDER_KIT_URL", "").strip()
-    if not url:
-        return None
-    target = os.path.join(tempfile.gettempdir(), "lvlnet-render-kit")
-    if not os.path.exists(os.path.join(target, "kit.json")):
-        with urllib.request.urlopen(url, timeout=120) as r:
-            data = r.read()
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            for name in z.namelist():
-                full = os.path.realpath(os.path.join(target, name))
-                if not full.startswith(os.path.realpath(target) + os.sep):
-                    raise RenderRefused("the art kit's zip has a path outside its folder")
+    return folder or _stored_kit_dir
+
+
+def unpack_kit(data: bytes) -> str:
+    """Check a zip of the kit and unpack it into a temporary folder named after its contents. Returns the folder
+    that holds kit.json (the zip's root, or its one top folder). RenderRefused for a zip that isn't a kit."""
+    if len(data) > MAX_KIT_ZIP_BYTES:
+        raise RenderRefused("the kit's zip is too big")
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise RenderRefused("that isn't a zip")
+    with z:
+        infos = z.infolist()
+        if sum(i.file_size for i in infos) > MAX_KIT_UNPACKED_BYTES:
+            raise RenderRefused("the kit's zip unpacks too big")
+        names = [i.filename for i in infos]
+        if "kit.json" in names:
+            top = ""
+        else:
+            tops = {n.split("/", 1)[0] for n in names if n.endswith("/kit.json") and n.count("/") == 1}
+            if len(tops) != 1:
+                raise RenderRefused("the zip has no kit.json at its root or in its one top folder")
+            top = tops.pop()
+        target = os.path.join(tempfile.gettempdir(), "lvlnet-render-kit", hashlib.sha256(data).hexdigest()[:16])
+        base = os.path.realpath(target)
+        for n in names:
+            full = os.path.realpath(os.path.join(target, n))
+            if full != base and not full.startswith(base + os.sep):
+                raise RenderRefused("the kit's zip has a path outside its folder")
+        if not os.path.exists(os.path.join(target, top, "kit.json")):
             z.extractall(target)
-        # A zip of the kit folder itself holds one top folder: use it.
-        if not os.path.exists(os.path.join(target, "kit.json")):
-            subs = [d for d in os.listdir(target) if os.path.isdir(os.path.join(target, d))]
-            if len(subs) == 1 and os.path.exists(os.path.join(target, subs[0], "kit.json")):
-                return os.path.join(target, subs[0])
-    return target
+    return os.path.join(target, top) if top else target
+
+
+def use_stored_kit(folder: str):
+    """Draw with the kit unpacked in `folder` from now on (a kit stored in LVLNet's database)."""
+    global _stored_kit_dir, _kit
+    with _kit_lock:
+        _stored_kit_dir = folder
+        _kit = None
+
+
+def kit_source():
+    """Where the kit comes from: "folder" (LEVEL_RENDER_KIT), "database" (uploaded), or None."""
+    if os.getenv("LEVEL_RENDER_KIT", "").strip():
+        return "folder"
+    return "database" if _stored_kit_dir else None
 
 
 def _get_kit():
@@ -68,7 +100,7 @@ def _get_kit():
 
 
 def available() -> bool:
-    return bool(os.getenv("LEVEL_RENDER_KIT", "").strip() or os.getenv("LEVEL_RENDER_KIT_URL", "").strip())
+    return kit_source() is not None
 
 
 def parse_level(xml_text: str):

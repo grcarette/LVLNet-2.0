@@ -9,6 +9,7 @@ from api.routes.auth import router as auth_router
 from api.routes.difficulty import router as difficulty_router
 from api.routes.drafts import router as drafts_router
 from api.routes.fetch import router as fetch_router
+from api.routes.render_kit import load_stored_kit, router as render_kit_router
 from api.routes.ghosts import router as ghosts_router
 from api.routes.wr import router as wr_router
 from api.routes.packs import router as packs_router
@@ -128,6 +129,11 @@ async def lifespan(app: FastAPI):
         )
     except Exception:
         pass
+    # The level-picture art kit lives in the database (api/routes/render_kit.py): unpack it for this run.
+    try:
+        await load_stored_kit()
+    except Exception as e:
+        print(f"[render-kit] couldn't load the stored kit: {type(e).__name__}: {e}")
     fitter = asyncio.create_task(difficulty_nightly())
     yield
     fitter.cancel()
@@ -146,6 +152,7 @@ app.include_router(ghosts_router)
 app.include_router(wr_router)
 # before levels: /levels/by-code and /levels/{code}/image live in fetch.py
 app.include_router(fetch_router)
+app.include_router(render_kit_router)
 app.include_router(levels_router)
 # drafts BEFORE packs: both live under /packs, and packs' GET /packs/{pack_id}
 # would otherwise capture /packs/drafts.
