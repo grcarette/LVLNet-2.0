@@ -259,7 +259,10 @@ def attr(e, name, default=0.0):
         return default
 
 
-def render(root, kit, ppu=50.0, max_x=2048, max_y=2048, sort_start=0, report=None):
+def render(root, kit, ppu=50.0, max_x=2048, max_y=2048, sort_start=0, report=None, game_order=False):
+    """game_order False (the default): the start plank and the goal draw under every piece on their sorting layer,
+    so pieces built over them show on top. True: the game's own order (the plank above the pieces), to compare
+    with the game's screenshots."""
     if root.get("levelSceneName") != "BlankLevel":
         raise SystemExit("only Blank Level is drawn so far (this level is %s)" % root.get("levelSceneName"))
     moved, destroyed, blocks = {}, set(), []
@@ -296,6 +299,8 @@ def render(root, kit, ppu=50.0, max_x=2048, max_y=2048, sort_start=0, report=Non
     # every block, with the walls, in no fixed order among them: 100-500 above the last block's base (seen in 11 levels).
     block_ids = {e.get("placeableID") for e in blocks}
     scene_items = []
+    first = []   # the start plank's and the goal's groups, wherever they come from (game_order False)
+    first_ids = {str(s.get("id", SCENE_IDS.get(path))) for path, s in kit.scene.items() if path in SCENE_IDS}
     for path, s in kit.scene.items():
         if path in destroyed or str(s.get("id", SCENE_IDS.get(path))) in block_ids:
             continue
@@ -308,6 +313,8 @@ def render(root, kit, ppu=50.0, max_x=2048, max_y=2048, sort_start=0, report=Non
             it = [g["layer"], s["base"] + g["order"][0], seq, g, (x, y, quarter_of(rz), 1, 1), None, False]
             if path == "StartPlank":
                 scene_items.append(it)
+            if path in SCENE_IDS:
+                first.append(it)
             items.append(it)
             seq += 1
 
@@ -345,7 +352,10 @@ def render(root, kit, ppu=50.0, max_x=2048, max_y=2048, sort_start=0, report=Non
         colour = (attr(e, "colR"), attr(e, "colG"), attr(e, "colB")) if piece["colourable"] else None
         tf = (attr(e, "pX"), attr(e, "pY"), quarter_of(attr(e, "rZ")), 1 if attr(e, "sX", 1) >= 0 else -1, 1 if attr(e, "sY", 1) >= 0 else -1)
         for g in piece["groups"]["list"]:
-            items.append([g["layer"], base + g["order"][0], seq, g, tf, colour, piece["colourable"], e.get("sceneID"), g["order"][0]])
+            it = [g["layer"], base + g["order"][0], seq, g, tf, colour, piece["colourable"], e.get("sceneID"), g["order"][0]]
+            if e.get("placeableID") in first_ids:
+                first.append(it)
+            items.append(it)
             seq += 1
         mine = subs_of.get(e.get("sceneID"), {})
         for s in piece["subs"]:
@@ -381,6 +391,10 @@ def render(root, kit, ppu=50.0, max_x=2048, max_y=2048, sort_start=0, report=Non
         after = after + 100 if after + 100 < WRAP else 0
     for it in scene_items:
         it[1] = after + it[3]["order"][0]
+    if not game_order:
+        # Under everything on their layer: below the lowest base any piece can have (0), keeping their own order.
+        for it in first:
+            it[1] = -WRAP + it[3]["order"][0]
 
     # The level's edges (the walls', ceiling's and death pit's lines), at their markers.
     for e in kit.edges:
@@ -424,10 +438,12 @@ def main(argv=None):
     ap.add_argument("--max", type=int, default=2048, help="largest width/height, 0 for none (game: 2048)")
     ap.add_argument("--quality", type=int, default=95, help="JPG quality (game: 95)")
     ap.add_argument("--sort-start", type=int, default=0, help="the game's sort-order counter before the level loads")
+    ap.add_argument("--game-order", action="store_true", help="the game's own draw order (start plank above the pieces); "
+                    "by default the start plank and goal draw under the pieces")
     a = ap.parse_args(argv)
     kit = Kit(a.kit)
     rep = {}
-    im = render(read_level(a.level), kit, a.ppu, a.max, a.max, a.sort_start, rep)
+    im = render(read_level(a.level), kit, a.ppu, a.max, a.max, a.sort_start, rep, a.game_order)
     if a.out.lower().endswith((".jpg", ".jpeg")):
         im.save(a.out, quality=a.quality)
     else:
