@@ -121,6 +121,11 @@ async def lifespan(app: FastAPI):
         await db.level_fetch_jobs.create_index([("state", 1), ("requested_at", 1)], name="fetch_jobs_open")
         await db.level_fetch_jobs.create_index([("code", 1), ("state", 1)], name="fetch_jobs_code")
         await db.level_fetch_jobs.create_index([("updated_at", 1)], name="fetch_jobs_ttl", expireAfterSeconds=7 * 24 * 3600)
+        # The bot's forum queue (cogs/forum_queue.py): game uploads waiting for their post.
+        await db.levels.create_index(
+            [("forum_pending_since", 1)], name="levels_forum_pending",
+            partialFilterExpression={"forum_pending": True},
+        )
     except Exception:
         pass
     fitter = asyncio.create_task(difficulty_nightly())

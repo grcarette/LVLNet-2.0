@@ -52,7 +52,7 @@ def creator_lookup_stages() -> list:
                         None,
                     ]
                 },
-                # A level posted by code has its full picture stored (api/routes/fetch.py); Imgur levels: null.
+                # A level posted by code or uploaded from the game has its full picture stored (api/routes/fetch.py); Imgur levels: null.
                 "imageUrl": {
                     "$cond": [
                         {"$ifNull": ["$image", False]},

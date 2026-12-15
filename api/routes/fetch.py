@@ -11,6 +11,13 @@ Console players can't take an Imgur screenshot, so the Discord bot can post a le
 
 A job a game took and didn't answer goes back to the queue after LEASE_SECONDS; after MAX_ATTEMPTS games
 have failed it, or when nobody took it within QUEUE_MINUTES, it fails with the reason.
+
+Levels uploaded from the game (POST /levels/from-game) get their picture the same way: a "picture" job
+(queue_picture) whose result only adds the picture to the stored level. The level's picture_state says how
+it went: "queued", "done", "failed" (not drawable, such as a stage other than Blank Level, or no game
+fetched it) or "wrong_author" (the game says someone else made the level than the player who uploaded it).
+A public level from the game waits for its forum post (forum_pending) until its picture is done or failed:
+the bot posts it then (cogs/forum_queue.py), and never a level whose author doesn't match.
 """
 import base64
 import binascii
@@ -98,12 +105,41 @@ async def _expire(job: dict) -> dict:
     """A queued job nobody took within QUEUE_MINUTES fails (looked at when it's read or claimed)."""
     if job["state"] in ("queued", "fetching") and _aware(job["requested_at"]) < _now() - timedelta(minutes=QUEUE_MINUTES):
         why = job.get("last_error") or "no Barnyard player was online to fetch it; try again later"
-        await db.level_fetch_jobs.update_one(
+        res = await db.level_fetch_jobs.update_one(
             {"_id": job["_id"], "state": job["state"]},
             {"$set": {"state": "failed", "error": why, "updated_at": _now()}},
         )
+        if res.modified_count:
+            await _picture_failed(job, why)
         job = dict(job, state="failed", error=why)
     return job
+
+
+async def _picture_failed(job: dict, why: str, state: str = "failed"):
+    """A picture job ended without a picture: the level says so, and its forum post (if it waits) goes ahead
+    without one, unless the author doesn't match (then there is no post)."""
+    if job.get("kind") != "picture":
+        return
+    update = {"picture_state": state, "picture_error": why[:300]}
+    if state == "wrong_author":
+        update["forum_pending"] = False
+    await db.levels.update_one({"code": job["code"], "picture_state": "queued"}, {"$set": update})
+
+
+async def queue_picture(code: str) -> bool:
+    """Have a Barnyard game fetch a level uploaded from the game, so LVLNet can draw its picture. False when
+    this server can't draw pictures (no render kit). The level is marked picture_state "queued"."""
+    if not level_render.available():
+        await db.levels.update_one({"code": code}, {"$set": {"picture_state": "none"}})
+        return False
+    if not await db.level_fetch_jobs.find_one({"code": code, "kind": "picture", "state": {"$in": ["queued", "fetching"]}}):
+        now = _now()
+        await db.level_fetch_jobs.insert_one({
+            "code": code, "kind": "picture", "state": "queued", "requested_at": now, "updated_at": now,
+            "attempts": 0, "tried_by": [], "error": "",
+        })
+    await db.levels.update_one({"code": code}, {"$set": {"picture_state": "queued"}, "$unset": {"picture_error": ""}})
+    return True
 
 
 # --------------------------------------------------------------------------- #
@@ -128,7 +164,7 @@ async def request_level_by_code(request: Request, body: CodeLevelRequest):
     if existing and not (existing.get("hidden") and not body.hidden and any(c in existing.get("creators", []) for c in body.creators)):
         raise HTTPException(409, "A level with that code already exists")
 
-    open_job = await db.level_fetch_jobs.find_one({"code": code, "state": {"$in": ["queued", "fetching"]}})
+    open_job = await db.level_fetch_jobs.find_one({"code": code, "kind": {"$ne": "picture"}, "state": {"$in": ["queued", "fetching"]}})
     if open_job:
         open_job = await _expire(open_job)
         if open_job["state"] != "failed":
@@ -256,6 +292,8 @@ async def _fail_attempt(job: dict, why: str, permanent: bool):
             "updated_at": _now(),
         }},
     )
+    if done:
+        await _picture_failed(job, why)
 
 
 @router.post("/fetch-jobs/{job_id}/result")
@@ -276,6 +314,18 @@ async def fetch_job_result(request: Request, job_id: str, body: FetchResult, gsi
         await _fail_attempt(job, (body.error or "the game couldn't fetch the level")[:300], body.permanent)
         return {"state": "noted"}
 
+    if job.get("kind") == "picture":
+        level = await db.levels.find_one({"code": job["code"]}, {"author_gsid": 1})
+        if not level:   # removed meanwhile: nothing to draw for
+            await db.level_fetch_jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "done", "error": "", "updated_at": _now(), "lease_until": None}})
+            return {"state": "done"}
+        fetched_author = (body.author_gsid or "").strip()
+        if fetched_author and level.get("author_gsid") and fetched_author != level["author_gsid"]:
+            why = "the game says another player made this level than the one who uploaded it"
+            await db.level_fetch_jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "failed", "error": why, "updated_at": _now(), "lease_until": None}})
+            await _picture_failed(job, why, "wrong_author")
+            return {"state": "failed", "error": why}
+
     try:
         root = level_render.parse_level(_level_text(body))
         if level_render.scene_of(root) not in level_render.DRAWN_SCENES:
@@ -290,6 +340,16 @@ async def fetch_job_result(request: Request, job_id: str, body: FetchResult, gsi
         await _fail_attempt(job, "the level's picture couldn't be drawn", True)
         print(f"[by-code] render failed for {job['code']}: {type(e).__name__}: {e}")
         return {"state": "failed", "error": "the level's picture couldn't be drawn"}
+
+    if job.get("kind") == "picture":
+        update = {"image": {"data": Binary(jpeg), "content_type": "image/jpeg"}, "picture_state": "done"}
+        await db.levels.update_one({"code": job["code"]}, {"$set": update, "$unset": {"picture_error": ""}})
+        await db.levels.update_one({"code": job["code"], "thumbnail": None}, {"$set": {"thumbnail": _thumbnail(jpeg)}})
+        await db.level_fetch_jobs.update_one(
+            {"_id": job["_id"]},
+            {"$set": {"state": "done", "error": "", "fetched_by": gsid, "updated_at": _now(), "lease_until": None}},
+        )
+        return {"state": "done"}
 
     name = (body.name or "").strip()[:NAME_MAX] or job["code"]
     author_gsid = (body.author_gsid or "").strip()

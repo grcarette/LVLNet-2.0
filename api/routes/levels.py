@@ -22,11 +22,12 @@ from api.models.level import (
     CreatorLevelsRequest,
 )
 from bson import ObjectId
-from datetime import timezone
+from datetime import datetime, timezone
 # ensure_account / _process_thumbnail live in the packs router. Importing them
 # here is safe (packs does not import levels, so there is no cycle) and reuses
 # the exact same account-seeding and thumbnail validate/downscale/PNG pipeline.
 from .packs import ensure_account, _process_thumbnail, update_display_name
+from .fetch import queue_picture
 
 router = APIRouter(prefix="/levels", tags=["levels"])
 
@@ -366,6 +367,11 @@ async def create_level_from_game(
     owned by a *different* author returns 409.
 
     Sent as multipart/form-data (an optional thumbnail file may be attached).
+
+    A Barnyard game then fetches the level so LVLNet draws its picture (fetch.queue_picture), and a public
+    level waits for the bot's forum post (forum_pending, posted by cogs/forum_queue.py once the picture is
+    done or failed). An unlisted (hidden) level gets its picture but no post: it is in no list, so its
+    author can give the code to a tournament organizer. Turning a level public later posts it then.
     """
     code = code.strip().upper()
     if not _is_valid_level_code(code):
@@ -402,7 +408,15 @@ async def create_level_from_game(
             update["author_name"] = display_name
         if thumbnail_doc is not None:
             update["thumbnail"] = thumbnail_doc
+        if hidden:
+            update["forum_pending"] = False
+        elif not any(existing.get(f) for f in ("forum_posts", "forum_post_id", "forum_posted_at", "forum_pending")) \
+                and existing.get("picture_state") != "wrong_author":
+            update["forum_pending"] = True       # public now and never posted: post it
+            update["forum_pending_since"] = datetime.now(timezone.utc)
         await db.levels.update_one({"code": code}, {"$set": update})
+        if not existing.get("image") and existing.get("picture_state") not in ("queued", "wrong_author"):
+            await queue_picture(code)
         return {"code": code, "hidden": hidden, "created": False}
 
     level_doc = {
@@ -416,8 +430,12 @@ async def create_level_from_game(
         "tournament_legal": False,  # arbiters set legality later, as today
         "hidden": hidden,
         "thumbnail": thumbnail_doc,
+        "source": "game",
+        "forum_pending": not hidden,                 # the bot posts it once its picture is drawn
+        "forum_pending_since": datetime.now(timezone.utc),
     }
     await db.levels.insert_one(level_doc)
+    await queue_picture(code)
     return {"code": code, "hidden": hidden, "created": True}
 
 HIDDEN_NAME_MAX = 100     # compuch.gg drops a longer name (adapters/lvlnet.py NAME_MAX)

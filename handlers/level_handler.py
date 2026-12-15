@@ -208,12 +208,12 @@ class LevelHandler:
         forum_name = os.getenv('LEVEL_FORUM_NAME', 'level-sharing')
         return discord.utils.get(guild.forums, name=forum_name)
 
-    async def post_level_to_forum(self, level_data, creator_names, mode, image=None):
+    async def post_level_to_forum(self, level_data, creator_names, mode, image=None, filename=None):
         """Create the forum thread in EVERY server the bot is in that has a
         matching forum, and record each created thread so removal can later
         clean them all up. A failure in one server is logged and skipped so it
         can't abort posting to the others."""
-        title = f"{level_data['code']} - {level_data['name']} - by {creator_names}"
+        title = f"{level_data['code']} - {level_data['name']} - by {creator_names}"[:100]   # Discord's cap on a thread name
         posts = []
         for guild in self.bot.guilds:
             forum_channel = self._find_forum(guild)
@@ -222,17 +222,18 @@ class LevelHandler:
             applied_tags = self._resolve_forum_tag(forum_channel, mode)
             try:
                 if image is not None:
-                    # A level posted by code: its picture is attached (one File per thread: a File is read once).
+                    # A level posted by code or uploaded from the game: its picture is attached (one File per
+                    # thread: a File is read once).
                     post = await forum_channel.create_thread(
                         name=title,
                         content=level_data['code'],
-                        file=discord.File(io.BytesIO(image), filename=f"{level_data['code']}.jpg"),
+                        file=discord.File(io.BytesIO(image), filename=filename or f"{level_data['code']}.jpg"),
                         applied_tags=applied_tags,
                     )
                 else:
                     post = await forum_channel.create_thread(
                         name=title,
-                        content=level_data['imgur_url'],
+                        content=level_data['imgur_url'] or level_data['code'],
                         applied_tags=applied_tags,
                     )
             except discord.HTTPException as e:

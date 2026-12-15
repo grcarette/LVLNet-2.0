@@ -25,6 +25,7 @@ class LVLNetBot(commands.Bot):
 
     async def setup_hook(self):
         await self.load_extension("cogs.level_cog")
+        await self.load_extension("cogs.forum_queue")   # posts public levels uploaded from the game
         GUILD = discord.Object(id=int(os.getenv('GUILD_ID')))
         self.tree.copy_global_to(guild=GUILD)
         await self.tree.sync(guild=GUILD)
