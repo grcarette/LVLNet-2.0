@@ -1,6 +1,18 @@
+import asyncio
+import io
 import os
+import re
 import aiohttp
 import discord
+
+# A level code as players type it: XXXX-XXXX (the dash optional).
+CODE_RE = re.compile(r"^[A-Za-z0-9]{4}-?[A-Za-z0-9]{4}$")
+BY_CODE_WAIT_SECONDS = 240   # how long the bot follows a code post before giving up on it
+BY_CODE_POLL_SECONDS = 4
+
+
+def looks_like_code(text):
+    return bool(CODE_RE.match((text or "").strip()))
 
 # Tag IDs from the ORIGINAL server's forum. Used only as a fallback when a
 # forum's tags can't be matched by name (see _resolve_forum_tag).
@@ -51,6 +63,75 @@ class LevelHandler:
             await self.post_level_to_forum(level_data, creator_names, mode)
 
         return result, None
+
+    async def post_level_by_code(self, code, mode, creators, post_to_forum=True, hidden=False, progress=None):
+        """Post a level by its code: LVLNet has a Barnyard player's game fetch it, draws its picture, and
+        stores it (api/routes/fetch.py). Waits up to BY_CODE_WAIT_SECONDS. progress(text) is awaited with a
+        line for the user while it waits. Returns (result, None) or (None, message), as post_level."""
+        creator_ids = [c.id if hasattr(c, "id") else int(c) for c in creators]
+        creator_names = ", ".join(c.display_name for c in creators if hasattr(c, "display_name"))
+        headers = {"X-API-Key": self.api_key} if self.api_key else {}
+        payload = {"code": code.strip(), "mode": mode, "creators": creator_ids, "hidden": hidden}
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(f"{self.api_base_url}/levels/by-code", json=payload, headers=headers) as resp:
+                    data = await self._json(resp)
+                    if resp.status not in (200, 201, 202):
+                        return None, self._by_code_error(resp.status, data)
+                job_id = data["job_id"]
+                if progress is not None:
+                    await progress("Fetching the level through a Barnyard player's game. This usually takes under a minute...")
+                waited = 0
+                while waited < BY_CODE_WAIT_SECONDS:
+                    await asyncio.sleep(BY_CODE_POLL_SECONDS)
+                    waited += BY_CODE_POLL_SECONDS
+                    async with session.get(f"{self.api_base_url}/levels/by-code/{job_id}", headers=headers) as resp:
+                        data = await self._json(resp)
+                        if resp.status != 200:
+                            continue
+                    if data.get("state") == "failed":
+                        return None, data.get("error") or "The level couldn't be fetched."
+                    if data.get("state") == "done":
+                        break
+                else:
+                    return None, ("No Barnyard player has fetched the level yet. It stays queued for a few minutes: "
+                                  "check the level list later, or post it again.")
+                result = data["level"]
+                image = None
+                async with session.get(f"{self.api_base_url}/levels/{result['code']}/image") as resp:
+                    if resp.status == 200:
+                        image = await resp.read()
+        except aiohttp.ClientError as e:
+            print(f"[level by code] network error: {e}")
+            return None, "Upload service is unavailable. Try again later."
+
+        for cid in creator_ids:
+            await self.dh.get_username(cid)
+        is_new = result.get("created") or result.get("unhidden")
+        if post_to_forum and is_new and not result.get("hidden"):
+            level_data = {"code": result["code"], "imgur_url": "", "name": result["name"], "creators": creator_ids, "mode": result["mode"]}
+            await self.post_level_to_forum(level_data, creator_names, mode, image=image)
+        return result, None
+
+    @staticmethod
+    async def _json(resp):
+        try:
+            return await resp.json()
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _by_code_error(status, data):
+        detail = data.get("detail") if isinstance(data, dict) else None
+        if status in (401, 403):
+            print(f"[level by code] auth/config error {status}: {detail}")
+            return "Upload service is misconfigured. Contact an admin."
+        if status == 503:
+            return detail or "Posting by code isn't available yet."
+        if status in (400, 409):
+            return detail or "That level can't be posted."
+        print(f"[level by code] unexpected status {status}: {detail}")
+        return "Upload failed due to an unexpected error."
 
     async def _upload_via_api(self, imgur_url, mode, creator_ids, hidden):
         """POST the level to the API.
@@ -127,7 +208,7 @@ class LevelHandler:
         forum_name = os.getenv('LEVEL_FORUM_NAME', 'level-sharing')
         return discord.utils.get(guild.forums, name=forum_name)
 
-    async def post_level_to_forum(self, level_data, creator_names, mode):
+    async def post_level_to_forum(self, level_data, creator_names, mode, image=None):
         """Create the forum thread in EVERY server the bot is in that has a
         matching forum, and record each created thread so removal can later
         clean them all up. A failure in one server is logged and skipped so it
@@ -140,11 +221,20 @@ class LevelHandler:
                 continue  # no matching forum in this server; skip it
             applied_tags = self._resolve_forum_tag(forum_channel, mode)
             try:
-                post = await forum_channel.create_thread(
-                    name=title,
-                    content=level_data['imgur_url'],
-                    applied_tags=applied_tags,
-                )
+                if image is not None:
+                    # A level posted by code: its picture is attached (one File per thread: a File is read once).
+                    post = await forum_channel.create_thread(
+                        name=title,
+                        content=level_data['code'],
+                        file=discord.File(io.BytesIO(image), filename=f"{level_data['code']}.jpg"),
+                        applied_tags=applied_tags,
+                    )
+                else:
+                    post = await forum_channel.create_thread(
+                        name=title,
+                        content=level_data['imgur_url'],
+                        applied_tags=applied_tags,
+                    )
             except discord.HTTPException as e:
                 print(f"[forum mirror] failed in guild {guild.id}: {e}")
                 continue

@@ -21,7 +21,7 @@ def creator_lookup_stages() -> list:
     A third kind, an organizer's hidden upload credited by name only, gives
     {id: null, username: author_name}.
 
-    `hidden` and `thumbnailUrl` are *additive* fields; older clients that don't
+    `hidden`, `thumbnailUrl` and `imageUrl` are *additive* fields; older clients that don't
     map them simply ignore them. These stages do NOT filter on `hidden` — each
     caller adds its own $match (e.g. the discovery endpoints keep excluding
     hidden; the pack-scoped resolver intentionally does not).
@@ -49,6 +49,14 @@ def creator_lookup_stages() -> list:
                     "$cond": [
                         {"$ifNull": ["$thumbnail", False]},
                         {"$concat": ["/levels/", "$code", "/thumbnail"]},
+                        None,
+                    ]
+                },
+                # A level posted by code has its full picture stored (api/routes/fetch.py); Imgur levels: null.
+                "imageUrl": {
+                    "$cond": [
+                        {"$ifNull": ["$image", False]},
+                        {"$concat": ["/levels/", "$code", "/image"]},
                         None,
                     ]
                 },

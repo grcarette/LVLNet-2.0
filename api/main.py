@@ -8,6 +8,7 @@ from slowapi.errors import RateLimitExceeded
 from api.routes.auth import router as auth_router
 from api.routes.difficulty import router as difficulty_router
 from api.routes.drafts import router as drafts_router
+from api.routes.fetch import router as fetch_router
 from api.routes.ghosts import router as ghosts_router
 from api.routes.wr import router as wr_router
 from api.routes.packs import router as packs_router
@@ -114,6 +115,12 @@ async def lifespan(app: FastAPI):
         await db.wr_events.create_index([("code", 1), ("players", 1), ("board", 1), ("gsid", 1), ("seconds", 1)], name="wr_events_record", unique=True)
         await db.wr_events.create_index([("code", 1), ("at", -1)], name="wr_events_level")
         await db.wr_track.create_index([("gsid", 1), ("code", 1), ("players", 1)], name="wr_track_player", unique=True)
+
+        # --- Levels posted by code (api/routes/fetch.py) ---
+        # The games' claim picks the oldest open job; a finished job is kept a week for the bot and for checks.
+        await db.level_fetch_jobs.create_index([("state", 1), ("requested_at", 1)], name="fetch_jobs_open")
+        await db.level_fetch_jobs.create_index([("code", 1), ("state", 1)], name="fetch_jobs_code")
+        await db.level_fetch_jobs.create_index([("updated_at", 1)], name="fetch_jobs_ttl", expireAfterSeconds=7 * 24 * 3600)
     except Exception:
         pass
     fitter = asyncio.create_task(difficulty_nightly())
@@ -132,6 +139,8 @@ app.include_router(auth_router)
 app.include_router(difficulty_router)
 app.include_router(ghosts_router)
 app.include_router(wr_router)
+# before levels: /levels/by-code and /levels/{code}/image live in fetch.py
+app.include_router(fetch_router)
 app.include_router(levels_router)
 # drafts BEFORE packs: both live under /packs, and packs' GET /packs/{pack_id}
 # would otherwise capture /packs/drafts.

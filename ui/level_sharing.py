@@ -1,4 +1,5 @@
 import discord
+from handlers.level_handler import looks_like_code
 import asyncio
 
 class CocreatorSelectMenu(discord.ui.UserSelect):
@@ -35,7 +36,7 @@ class RemoveLevelModal(discord.ui.Modal, title="Remove Level"):
         await self.callback(interaction, self.code.value)
 
 class LevelConfigModal(discord.ui.Modal, title="Post Level"):
-    imgur = discord.ui.TextInput(label="Imgur Link", placeholder="Enter the Imgur link for the level")
+    imgur = discord.ui.TextInput(label="Level code or Imgur link", placeholder="XXXX-XXXX, or the Imgur link for the level")
 
     def __init__(self, callback):
         super().__init__()
@@ -179,6 +180,16 @@ class LevelSharingView(discord.ui.View):
 
     async def handle_mode_selection(self, interaction, imgur_link, mode, creators, hidden=False):
         await interaction.response.defer(ephemeral=True)
+        if looks_like_code(imgur_link):
+            # No Imgur post: a Barnyard player's game fetches the level and LVLNet draws its picture.
+            async def progress(text):
+                await interaction.followup.send(text, ephemeral=True)
+            result, error = await self.bot.lh.post_level_by_code(imgur_link, mode, creators, hidden=hidden, progress=progress)
+            if result:
+                await interaction.followup.send(f"Level {result['name']} ({result['code']}) has been posted.", ephemeral=True)
+            else:
+                await interaction.followup.send(f"Failed to post level: {error}", ephemeral=True)
+            return
         result, error = await self.bot.lh.post_level(imgur_link, mode, creators, hidden=hidden)
         if result:
             await interaction.delete_original_response()

@@ -93,6 +93,9 @@ class LevelCog(commands.Cog):
                 
                 embed.set_image(url=direct_link)
                 embed.description = f"[View on Imgur]({level['imgur_url']})"
+            elif level.get('imageUrl'):
+                # Posted by code: LVLNet drew the picture (api/routes/fetch.py). Discord loads it from the API.
+                embed.set_image(url=self.bot.lh.api_base_url + level['imageUrl'])
             embed_list.append(embed)
 
         await interaction.followup.send(embeds=embed_list)
