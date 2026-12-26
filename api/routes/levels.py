@@ -11,15 +11,17 @@ from fastapi import (
 )
 from typing import List, Optional
 
+from .. import forum
 from ..auth import enforce_gsid, require_session
 from ..db import db
 from ..imgur import get_imgur_data
 from ..level_projection import creator_lookup_stages
+from ..links import linked_discord, name_creator
 from api.models.level import LevelCreateRequest
 from api.utils import limiter, require_api_key, has_api_key
 from api.models.level import (
     LevelCreateRequest, LegalityUpdateRequest, ReviewUpdateRequest, HiddenLevelRequest,
-    CreatorLevelsRequest,
+    CreatorLevelsRequest, ListingRequest,
 )
 from bson import ObjectId
 from datetime import datetime, timezone
@@ -27,7 +29,7 @@ from datetime import datetime, timezone
 # here is safe (packs does not import levels, so there is no cycle) and reuses
 # the exact same account-seeding and thumbnail validate/downscale/PNG pipeline.
 from .packs import ensure_account, _process_thumbnail, update_display_name
-from .fetch import queue_picture
+from .fetch import SENT_MAX_BYTES, draw_sent, queue_picture
 
 router = APIRouter(prefix="/levels", tags=["levels"])
 
@@ -118,7 +120,7 @@ async def get_levels_by_creators(request: Request, body: CreatorLevelsRequest):
     if body.since is not None:
         since = body.since if body.since.tzinfo else body.since.replace(tzinfo=timezone.utc)
         match["_id"] = {"$gt": ObjectId.from_datetime(since)}
-    found = await db.levels.find(match, {"_id": 1, "code": 1}).sort("_id", -1).limit(limit).to_list(length=limit)
+    found = await db.levels.find(match, {"_id": 1, "code": 1, "author_gsid": 1, "author_name": 1, "creators": 1}).sort("_id", -1).limit(limit).to_list(length=limit)
     if not found:
         return []
     created = {d["code"]: d["_id"].generation_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") for d in found}
@@ -126,8 +128,16 @@ async def get_levels_by_creators(request: Request, body: CreatorLevelsRequest):
         {"$match": {"code": {"$in": list(created)}}},
         *creator_lookup_stages(),
     ]).to_list(length=len(created))
+    asked = set(gsids) | set(discord_ids)
+    by_code = {d["code"]: d for d in found}
     for r in rows:
         r["created"] = created.get(r["code"])
+        # Shown under its Discord name, but asked for by its game account (or the other way round): that one is named
+        # too, so the caller finds who it asked for.
+        if not any(c["id"] in asked for c in r["creators"]):
+            by = by_code[r["code"]]
+            who = next((i for i in (by.get("author_gsid"), *(by.get("creators") or [])) if i in asked), None)
+            r["creators"].append({"id": who, "username": by.get("author_name") or "Player"})
     rows.sort(key=lambda r: r["created"] or "", reverse=True)
     return rows
 
@@ -350,6 +360,7 @@ async def create_level_from_game(
     displayName: str = Form("", description="author display name to store/resolve"),
     hidden: bool = Form(False, description="true when the player uploaded 'unlisted'"),
     thumbnail: Optional[UploadFile] = File(None),
+    level: Optional[UploadFile] = File(None, description="the level's file (its XML), gzipped"),
     token_gsid: str = Depends(require_session),
 ):
     """Register a level created in-game by code (no Imgur, no API key).
@@ -359,7 +370,8 @@ async def create_level_from_game(
     session (`Authorization: Bearer <token>` from POST /auth/login); a `gsid`
     field that names someone else is a 401. Without a session anyone could
     claim a level for any player. The level carries the player's display name
-    for read-time resolution.
+    for read-time resolution, and when the game is linked to compuch.gg it is
+    credited to the player's Discord account, as the bot's levels are (links.py).
 
     Idempotent re-register: if the code already exists AND is authored by the
     same gsid, this updates it (name / mode / hidden / thumbnail) instead of
@@ -368,10 +380,11 @@ async def create_level_from_game(
 
     Sent as multipart/form-data (an optional thumbnail file may be attached).
 
-    A Barnyard game then fetches the level so LVLNet draws its picture (fetch.queue_picture), and a public
-    level waits for the bot's forum post (forum_pending, posted by cogs/forum_queue.py once the picture is
-    done or failed). An unlisted (hidden) level gets its picture but no post: it is in no list, so its
-    author can give the code to a tournament organizer. Turning a level public later posts it then.
+    With the level's file along, LVLNet draws its picture at once (fetch.draw_sent); without it, another
+    player's Barnyard game fetches the level for that (fetch.queue_picture). A public level waits for the
+    bot's forum post (forum_pending, posted by cogs/forum_queue.py once the picture is done or failed). An
+    unlisted (hidden) level gets its picture but no post: it is in no list, so its author can give the code
+    to a tournament organizer. Turning a level public later posts it then, and hiding it takes the post down.
     """
     code = code.strip().upper()
     if not _is_valid_level_code(code):
@@ -393,30 +406,40 @@ async def create_level_from_game(
     if thumbnail is not None:
         thumbnail_doc = await _process_thumbnail(thumbnail)
 
+    packed = await level.read(SENT_MAX_BYTES + 1) if level is not None else b""
+    if len(packed) > SENT_MAX_BYTES:
+        packed = b""      # never a reason to refuse the level: a game fetches it then
+
     # Auto-register the account on first contact; refresh the display name.
     await ensure_account(gsid)
     await update_display_name(gsid, display_name)
+    discord = await linked_discord(gsid)
+    if discord is not None:
+        await name_creator(discord, display_name)
 
     existing = await db.levels.find_one({"code": code})
+    if existing is not None and existing.get("picture_state") == "wrong_author":
+        if existing.get("author_gsid") == gsid:
+            raise HTTPException(409, "The game says another player made this level")
+        await db.levels.delete_one({"_id": existing["_id"]})      # it wasn't theirs: whoever made it takes it over
+        existing = None
     if existing is not None:
         if existing.get("author_gsid") != gsid:
             # Owned by someone else (or a discord-authored level). Don't clobber.
             raise HTTPException(409, "A level with that code already exists")
 
-        update = {"name": name, "mode": mode_l, "hidden": hidden}
+        change = await _relist(existing, hidden)
+        change["$set"].update(name=name, mode=mode_l)
         if display_name:
-            update["author_name"] = display_name
+            change["$set"]["author_name"] = display_name
         if thumbnail_doc is not None:
-            update["thumbnail"] = thumbnail_doc
-        if hidden:
-            update["forum_pending"] = False
-        elif not any(existing.get(f) for f in ("forum_posts", "forum_post_id", "forum_posted_at", "forum_pending")) \
-                and existing.get("picture_state") != "wrong_author":
-            update["forum_pending"] = True       # public now and never posted: post it
-            update["forum_pending_since"] = datetime.now(timezone.utc)
-        await db.levels.update_one({"code": code}, {"$set": update})
-        if not existing.get("image") and existing.get("picture_state") not in ("queued", "wrong_author"):
-            await queue_picture(code)
+            change["$set"]["thumbnail"] = thumbnail_doc
+        if discord is not None and not existing.get("creators"):
+            change["$set"]["creators"] = [discord]
+        await db.levels.update_one({"code": code}, change)
+        if not existing.get("image") and (packed or existing.get("picture_state") != "queued"):
+            if not (packed and await draw_sent(code, gsid, packed)):
+                await queue_picture(code)
         return {"code": code, "hidden": hidden, "created": False}
 
     level_doc = {
@@ -424,7 +447,7 @@ async def create_level_from_game(
         "name": name,
         "mode": mode_l,
         "imgur_url": "",            # game levels have no Imgur source
-        "creators": [],             # no discord creators
+        "creators": [discord] if discord is not None else [],
         "author_gsid": gsid,        # gsid authorship
         "author_name": display_name or "",
         "tournament_legal": False,  # arbiters set legality later, as today
@@ -435,8 +458,80 @@ async def create_level_from_game(
         "forum_pending_since": datetime.now(timezone.utc),
     }
     await db.levels.insert_one(level_doc)
-    await queue_picture(code)
+    if not (packed and await draw_sent(code, gsid, packed)):
+        await queue_picture(code)
     return {"code": code, "hidden": hidden, "created": True}
+
+
+# --------------------------------------------------------------------------- #
+# A level its author changes in the game: deleted, or taken out of the game's
+# lists or put back in them. Barnyard tells LVLNet then.
+# --------------------------------------------------------------------------- #
+
+async def _relist(level: dict, hidden: bool) -> dict:
+    """What hiding a level, or making it public, changes in it (the update for its document). A hidden level's
+    forum posts are taken down; a public one that has none waits for its post."""
+    if hidden:
+        if not level.get("hidden"):
+            await forum.take_down(level, "hidden")
+        return {"$set": {"hidden": True, "forum_pending": False}, "$unset": {f: "" for f in forum.POST_FIELDS}}
+    change = {"$set": {"hidden": False}}
+    if not any(level.get(f) for f in (*forum.POST_FIELDS, "forum_pending")) and level.get("picture_state") != "wrong_author":
+        change["$set"].update(forum_pending=True, forum_pending_since=datetime.now(timezone.utc))
+    return change
+
+
+async def _changer(request: Request, trusted: bool = Depends(has_api_key)) -> Optional[str]:
+    """Who asks: the gsid of a session, or None for the holder of the API key, who may change any level."""
+    return None if trusted else await require_session(request)
+
+
+async def _level_to_change(code: str, gsid: Optional[str]) -> dict:
+    """The level, without its pictures, when this caller may change it: it was uploaded by their game account, or
+    their Discord account is one of its creators (what the bot's Remove Level asks for, too). Nobody but an admin
+    may once the game said it isn't its uploader's level: it stays hidden."""
+    level = await db.levels.find_one({"code": code.strip().upper()}, {"image": 0, "thumbnail": 0})
+    if level is None:
+        raise HTTPException(404, "Level not found")
+    if gsid is None:
+        return level
+    discord = await linked_discord(gsid)
+    theirs = level.get("author_gsid") == gsid or (discord is not None and discord in (level.get("creators") or []))
+    if not theirs or level.get("picture_state") == "wrong_author":
+        raise HTTPException(403, "Only the level's author can change it")
+    return level
+
+
+@router.delete("/{code}")
+@limiter.limit("30/minute")
+async def delete_level(request: Request, code: str, gsid: Optional[str] = Depends(_changer)):
+    """The level's author deleted it in the game (session), or an admin takes it out (API key): it goes, and the bot
+    removes its forum posts. 404 when LVLNet doesn't have it, 403 when it isn't the caller's."""
+    level = await _level_to_change(code, gsid)
+    await forum.take_down(level, "deleted")
+    await db.levels.delete_one({"_id": level["_id"]})
+    # One a game is fetching right now stays: its answer finds no level and does nothing.
+    await db.level_fetch_jobs.delete_many({"code": level["code"], "kind": {"$in": ["picture", "check"]}, "state": "queued"})
+    return {"code": level["code"], "removed": True}
+
+
+@router.patch("/{code}/listing")
+@limiter.limit("30/minute")
+async def set_level_listing(request: Request, code: str, body: ListingRequest, gsid: Optional[str] = Depends(_changer)):
+    """The level's author took it out of the game's lists (hidden true) or published it (false): the same here. A
+    hidden level stays reachable by its code, and is in no list, no random draw and not on the forum."""
+    mode = (body.mode or "").strip().lower()
+    if mode and mode not in VALID_MODES:
+        raise HTTPException(400, f"mode must be one of {VALID_MODES}")
+    level = await _level_to_change(code, gsid)
+    change = await _relist(level, body.hidden) if bool(level.get("hidden")) != body.hidden else {}
+    # Published as another kind of level than it was uploaded as. A tournament legal one stays what the arbiters saw.
+    if mode and not body.hidden and mode != level.get("mode") and not level.get("tournament_legal"):
+        change.setdefault("$set", {})["mode"] = mode
+    if change:
+        await db.levels.update_one({"_id": level["_id"]}, change)
+    return {"code": level["code"], "hidden": body.hidden, "changed": bool(change)}
+
 
 HIDDEN_NAME_MAX = 100     # compuch.gg drops a longer name (adapters/lvlnet.py NAME_MAX)
 HIDDEN_AUTHOR_MAX = 40    # and a longer creator name (CREATOR_NAME_MAX)

@@ -12,16 +12,23 @@ Console players can't take an Imgur screenshot, so the Discord bot can post a le
 A job a game took and didn't answer goes back to the queue after LEASE_SECONDS; after MAX_ATTEMPTS games
 have failed it, or when nobody took it within QUEUE_MINUTES, it fails with the reason.
 
-Levels uploaded from the game (POST /levels/from-game) get their picture the same way: a "picture" job
-(queue_picture) whose result only adds the picture to the stored level. The level's picture_state says how
-it went: "queued", "done", "failed" (not drawable, such as a stage other than Blank Level, or no game
-fetched it), "no_room" (LVLNet's storage was nearly full) or "wrong_author" (the game says someone else made
-the level than the player who uploaded it).
+Levels uploaded from the game (POST /levels/from-game) bring their file along since Barnyard 1.0.7, so LVLNet
+draws them at once (draw_sent). An upload without it (an older Barnyard, UCHMapPacks) gets its picture the way
+above: a "picture" job (queue_picture) whose result only adds the picture to the stored level. The level's
+picture_state says how it went: "queued", "done", "failed" (not drawable, such as a stage other than Blank Level,
+or no game fetched it), "no_room" (LVLNet's storage was nearly full) or "wrong_author" (the game says someone else
+made the level than the player who uploaded it).
 A public level from the game waits for its forum post (forum_pending) until its picture is done or failed:
 the bot posts it then (cogs/forum_queue.py), and never a level whose author doesn't match.
+The game gives a file it already has the code it had before, whoever made it, so an uploader isn't always the
+author. For a level that came with its file another player's game looks that up later, and whether the file is the
+one the game has (a "check" job); nothing waits for it. A level that isn't its uploader's is hidden and loses its
+picture, forum post and creator; one with another file is drawn again from the game's.
 """
+import asyncio
 import base64
 import binascii
+import hashlib
 import io
 import re
 import zlib
@@ -34,9 +41,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from PIL import Image
 from pydantic import BaseModel
 
-from .. import level_render, storage
+from .. import forum, level_render, storage
 from ..auth import require_session
 from ..db import db
+from ..links import same_player
 from ..utils import limiter, require_api_key
 from .packs import THUMBNAIL_BOUNDS, ensure_account, update_display_name
 
@@ -48,6 +56,7 @@ MAX_ATTEMPTS = 3
 QUEUE_MINUTES = 15
 IDLE_RETRY_SECONDS = 60      # how long a game waits before asking again when there's no work
 BUSY_RETRY_SECONDS = 5       # ... and right after it finished one
+SENT_MAX_BYTES = 2 * 1024 * 1024     # the gzipped level file that comes with an upload (Barnyard's requests stop at 1 MB)
 NAME_MAX = 100
 CODE_RE = re.compile(r"^[A-Z0-9]{4}-?[A-Z0-9]{4}$")
 
@@ -116,15 +125,12 @@ async def _expire(job: dict) -> dict:
     return job
 
 
-async def _picture_failed(job: dict, why: str, state: str = "failed"):
+async def _picture_failed(job: dict, why: str):
     """A picture job ended without a picture: the level says so, and its forum post (if it waits) goes ahead
-    without one, unless the author doesn't match (then there is no post)."""
+    without one."""
     if job.get("kind") != "picture":
         return
-    update = {"picture_state": state, "picture_error": why[:300]}
-    if state == "wrong_author":
-        update["forum_pending"] = False
-    await db.levels.update_one({"code": job["code"], "picture_state": "queued"}, {"$set": update})
+    await db.levels.update_one({"code": job["code"], "picture_state": "queued"}, {"$set": {"picture_state": "failed", "picture_error": why[:300]}})
 
 
 async def queue_picture(code: str) -> bool:
@@ -143,6 +149,57 @@ async def queue_picture(code: str) -> bool:
         })
     await db.levels.update_one({"code": code}, {"$set": {"picture_state": "queued"}, "$unset": {"picture_error": ""}})
     return True
+
+
+_drawing = set()      # the drawings under way: a task nobody holds may be dropped half way
+
+
+async def draw_sent(code: str, gsid: str, packed: bytes) -> bool:
+    """Draw a level from the file its uploader's game sent along, in the background: the upload doesn't wait for it.
+    There is a job for it, as if that game had taken one: when this server stops half way or can't read the file, the
+    job goes on to another game after its lease. False when LVLNet draws nothing now (queue_picture says why)."""
+    if not level_render.available() or not await storage.room_for_pictures():
+        return False
+    now = _now()
+    mine = {
+        "state": "fetching", "claimed_by": gsid, "lease_until": now + timedelta(seconds=LEASE_SECONDS),
+        "requested_at": now, "updated_at": now, "attempts": 1, "tried_by": [gsid], "error": "",
+    }
+    # An earlier upload of it may still be waiting for a game: this file is quicker.
+    job = await db.level_fetch_jobs.find_one_and_update(
+        {"code": code, "kind": "picture", "state": "queued"}, {"$set": mine}, return_document=True)
+    if job is None:
+        if await db.level_fetch_jobs.find_one({"code": code, "kind": "picture", "state": "fetching"}, {"_id": 1}):
+            return True      # a game is sending it right now
+        job = {"code": code, "kind": "picture", **mine}
+        job["_id"] = (await db.level_fetch_jobs.insert_one(job)).inserted_id
+    await db.levels.update_one({"code": code}, {"$set": {"picture_state": "queued"}, "$unset": {"picture_error": ""}})
+    task = asyncio.create_task(_draw_sent(job, packed))
+    _drawing.add(task)
+    task.add_done_callback(_drawing.discard)
+    return True
+
+
+async def _draw_sent(job: dict, packed: bytes):
+    try:
+        text = await asyncio.to_thread(_unpacked, packed)
+        root = await asyncio.to_thread(level_render.parse_level, text)
+        if level_render.scene_of(root) in level_render.DRAWN_SCENES:
+            await _store_picture(job, await level_render.draw(root), job["claimed_by"])
+        else:
+            await _fail_attempt(job, _not_drawn(root), True)
+        now = _now()
+        await db.level_fetch_jobs.insert_one({      # is it their level, and this its file? Another player's game must say so
+            "code": job["code"], "kind": "check", "file": _digest(text), "state": "queued", "requested_at": now,
+            "updated_at": now, "attempts": 0, "tried_by": [job["claimed_by"]], "error": "",
+        })
+    except Exception as e:      # the file can't be read or drawn: a game fetches the level as the game has it
+        print(f"[from-game] {job['code']} couldn't be drawn from its upload: {type(e).__name__}: {e}")
+        await _fail_attempt(job, "the level file sent with the upload couldn't be drawn", False)
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 # --------------------------------------------------------------------------- #
@@ -169,7 +226,7 @@ async def request_level_by_code(request: Request, body: CodeLevelRequest):
     if existing and not (existing.get("hidden") and not body.hidden and any(c in existing.get("creators", []) for c in body.creators)):
         raise HTTPException(409, "A level with that code already exists")
 
-    open_job = await db.level_fetch_jobs.find_one({"code": code, "kind": {"$ne": "picture"}, "state": {"$in": ["queued", "fetching"]}})
+    open_job = await db.level_fetch_jobs.find_one({"code": code, "kind": None, "state": {"$in": ["queued", "fetching"]}})
     if open_job:
         open_job = await _expire(open_job)
         if open_job["state"] != "failed":
@@ -234,23 +291,27 @@ async def claim_fetch_job(request: Request, gsid: str = Depends(require_session)
     stale = db.level_fetch_jobs.find({"state": {"$in": ["queued", "fetching"]}, "requested_at": {"$lt": now - timedelta(minutes=QUEUE_MINUTES)}})
     async for job in stale:
         await _expire(job)
-    job = await db.level_fetch_jobs.find_one_and_update(
-        {
-            "$or": [
-                {"state": "queued"},
-                {"state": "fetching", "lease_until": {"$lt": now}},
-            ],
-            "tried_by": {"$ne": gsid},
-            "attempts": {"$lt": MAX_ATTEMPTS},
-        },
-        {
-            "$set": {"state": "fetching", "claimed_by": gsid, "lease_until": now + timedelta(seconds=LEASE_SECONDS), "updated_at": now},
-            "$inc": {"attempts": 1},
-            "$push": {"tried_by": gsid},
-        },
-        sort=[("requested_at", 1)],
-        return_document=True,
-    )
+    for kind in ({"$ne": "check"}, "check"):      # what somebody waits for goes first
+        job = await db.level_fetch_jobs.find_one_and_update(
+            {
+                "$or": [
+                    {"state": "queued"},
+                    {"state": "fetching", "lease_until": {"$lt": now}},
+                ],
+                "kind": kind,
+                "tried_by": {"$ne": gsid},
+                "attempts": {"$lt": MAX_ATTEMPTS},
+            },
+            {
+                "$set": {"state": "fetching", "claimed_by": gsid, "lease_until": now + timedelta(seconds=LEASE_SECONDS), "updated_at": now},
+                "$inc": {"attempts": 1},
+                "$push": {"tried_by": gsid},
+            },
+            sort=[("requested_at", 1)],
+            return_document=True,
+        )
+        if job:
+            break
     if not job:
         return {"job": None, "retry_after": IDLE_RETRY_SECONDS}
     return {"job": {"job_id": str(job["_id"]), "code": job["code"], "lease_seconds": LEASE_SECONDS}, "retry_after": BUSY_RETRY_SECONDS}
@@ -265,14 +326,22 @@ def _thumbnail(jpeg: bytes) -> dict:
 
 
 def _level_text(body: FetchResult) -> str:
-    """The level's XML from xml or xml_gzip; a gzip that grows past the size cap is refused, not inflated."""
+    """The level's XML from xml or xml_gzip."""
     if not body.xml_gzip:
         return body.xml
     try:
         packed = base64.b64decode(body.xml_gzip, validate=True)
+    except (binascii.Error, ValueError):
+        raise level_render.RenderRefused("the level file couldn't be read")
+    return _unpacked(packed)
+
+
+def _unpacked(packed: bytes) -> str:
+    """The gzipped level file as text; one that grows past the size cap is refused, not inflated."""
+    try:
         d = zlib.decompressobj(16 + zlib.MAX_WBITS)
         raw = d.decompress(packed, level_render.MAX_XML_BYTES + 1)
-    except (binascii.Error, zlib.error, ValueError):
+    except (zlib.error, ValueError):
         raise level_render.RenderRefused("the level file couldn't be read")
     if len(raw) > level_render.MAX_XML_BYTES or d.unconsumed_tail:
         raise level_render.RenderRefused("the level file is too big")
@@ -282,11 +351,52 @@ def _level_text(body: FetchResult) -> str:
         raise level_render.RenderRefused("the level file couldn't be read")
 
 
+def _not_drawn(root) -> str:
+    return ("only Blank Level levels can be pictured so far (this one is built on %s): post it with an Imgur link instead"
+            % (level_render.scene_of(root) or "an unknown stage"))
+
+
+async def _store_picture(job: dict, jpeg: bytes, by: str, thumbnail: bool = False):
+    """The picture of a level uploaded from the game is drawn: the level gets it, and a thumbnail if it has none
+    (thumbnail: even if it has one)."""
+    level = {"code": job["code"]}
+    update = {"image": {"data": Binary(jpeg), "content_type": "image/jpeg"}, "picture_state": "done"}
+    await db.levels.update_one(level, {"$set": update, "$unset": {"picture_error": ""}})
+    if not thumbnail:
+        level["thumbnail"] = None
+    await db.levels.update_one(level, {"$set": {"thumbnail": _thumbnail(jpeg)}})
+    await db.level_fetch_jobs.update_one(
+        {"_id": job["_id"]},
+        {"$set": {"state": "done", "error": "", "fetched_by": by, "updated_at": _now(), "lease_until": None}},
+    )
+
+
+def _same_file(job: dict, body: FetchResult) -> bool:
+    """A check: whether the uploader sent the file the game has. An answer without a readable file says nothing."""
+    try:
+        text = _level_text(body)
+    except level_render.RenderRefused:
+        return True
+    return not text or _digest(text) == job.get("file")
+
+
+async def _not_theirs(job: dict, level: dict) -> str:
+    """The game says someone else made this level than the player who uploaded it (see the header)."""
+    why = "the game says another player made this level than the one who uploaded it"
+    await db.level_fetch_jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "failed", "error": why, "updated_at": _now(), "lease_until": None}})
+    await db.levels.update_one({"code": job["code"]}, {
+        "$set": {"picture_state": "wrong_author", "picture_error": why, "forum_pending": False, "hidden": True, "creators": []},
+        "$unset": {"image": "", **{f: "" for f in forum.POST_FIELDS}},
+    })
+    await forum.take_down(level, "wrong_author")
+    return why
+
+
 async def _fail_attempt(job: dict, why: str, permanent: bool):
     """This game's try failed: the job goes back to the queue, or fails when it can't be had or every try is used."""
     done = permanent or job.get("attempts", 0) >= MAX_ATTEMPTS
     await db.level_fetch_jobs.update_one(
-        {"_id": job["_id"]},
+        {"_id": job["_id"], "state": "fetching", "claimed_by": job.get("claimed_by")},      # still that game's
         {"$set": {
             "state": "failed" if done else "queued",
             "error": why if done else "",
@@ -317,24 +427,24 @@ async def fetch_job_result(request: Request, job_id: str, body: FetchResult, gsi
         await _fail_attempt(job, (body.error or "the game couldn't fetch the level")[:300], body.permanent)
         return {"state": "noted"}
 
-    if job.get("kind") == "picture":
-        level = await db.levels.find_one({"code": job["code"]}, {"author_gsid": 1})
-        if not level:   # removed meanwhile: nothing to draw for
+    other_file = False
+    if job.get("kind") in ("picture", "check"):
+        level = await db.levels.find_one({"code": job["code"]}, {"image": 0, "thumbnail": 0})
+        fetched_author = (body.author_gsid or "").strip()
+        if level and fetched_author and level.get("author_gsid") and not await same_player(fetched_author, level["author_gsid"]):
+            return {"state": "failed", "error": await _not_theirs(job, level)}
+        if not level or (job["kind"] == "check" and _same_file(job, body)):      # removed meanwhile, or all is well
             await db.level_fetch_jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "done", "error": "", "updated_at": _now(), "lease_until": None}})
             return {"state": "done"}
-        fetched_author = (body.author_gsid or "").strip()
-        if fetched_author and level.get("author_gsid") and fetched_author != level["author_gsid"]:
-            why = "the game says another player made this level than the one who uploaded it"
-            await db.level_fetch_jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "failed", "error": why, "updated_at": _now(), "lease_until": None}})
-            await _picture_failed(job, why, "wrong_author")
-            return {"state": "failed", "error": why}
+        if job["kind"] == "check":      # what was drawn from the other file goes, and the game's is drawn, as for a picture job
+            job["kind"], other_file = "picture", True
+            await db.level_fetch_jobs.update_one({"_id": job["_id"]}, {"$set": {"kind": "picture"}})
+            await db.levels.update_one({"code": job["code"]}, {"$set": {"picture_state": "queued"}, "$unset": {"image": ""}})
 
     try:
         root = level_render.parse_level(_level_text(body))
         if level_render.scene_of(root) not in level_render.DRAWN_SCENES:
-            raise level_render.RenderRefused(
-                "only Blank Level levels can be pictured so far (this one is built on %s): post it with an Imgur link instead"
-                % (level_render.scene_of(root) or "an unknown stage"))
+            raise level_render.RenderRefused(_not_drawn(root))
         jpeg = await level_render.draw(root)
     except level_render.RenderRefused as e:
         await _fail_attempt(job, str(e), True)
@@ -345,13 +455,7 @@ async def fetch_job_result(request: Request, job_id: str, body: FetchResult, gsi
         return {"state": "failed", "error": "the level's picture couldn't be drawn"}
 
     if job.get("kind") == "picture":
-        update = {"image": {"data": Binary(jpeg), "content_type": "image/jpeg"}, "picture_state": "done"}
-        await db.levels.update_one({"code": job["code"]}, {"$set": update, "$unset": {"picture_error": ""}})
-        await db.levels.update_one({"code": job["code"], "thumbnail": None}, {"$set": {"thumbnail": _thumbnail(jpeg)}})
-        await db.level_fetch_jobs.update_one(
-            {"_id": job["_id"]},
-            {"$set": {"state": "done", "error": "", "fetched_by": gsid, "updated_at": _now(), "lease_until": None}},
-        )
+        await _store_picture(job, jpeg, gsid, thumbnail=other_file)
         return {"state": "done"}
 
     name = (body.name or "").strip()[:NAME_MAX] or job["code"]

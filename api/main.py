@@ -21,6 +21,7 @@ from api.routes.versions import router as versions_router
 from api.utils import limiter
 from api.db import db
 from api.difficulty import nightly as difficulty_nightly
+from api.links import credit_all
 from api.storage import is_full, router as storage_router, shrink_at_start
 
 
@@ -132,12 +133,18 @@ async def lifespan(app: FastAPI):
         )
     except Exception:
         pass
+    # One name per creator: two rows would list them twice (api/level_projection.py). On its own, so that rows from
+    # before this index can't keep the ones above from being made.
+    try:
+        await db.users.create_index([("discord_id", 1)], name="users_discord", unique=True)
+    except Exception as e:
+        print(f"[creators] no unique names: {type(e).__name__}: {e}")
     # The level-picture art kit lives in the database (api/routes/render_kit.py): unpack it for this run.
     try:
         await load_stored_kit()
     except Exception as e:
         print(f"[render-kit] couldn't load the stored kit: {type(e).__name__}: {e}")
-    jobs = [asyncio.create_task(difficulty_nightly()), asyncio.create_task(shrink_at_start())]
+    jobs = [asyncio.create_task(difficulty_nightly()), asyncio.create_task(shrink_at_start()), asyncio.create_task(credit_all())]
     yield
     for job in jobs:
         job.cancel()

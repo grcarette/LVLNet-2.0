@@ -29,6 +29,17 @@ class LogHandler:
         await log_channel.send(embed=embed)
         return True
 
+    async def log_left_pool(self, name, code, why):
+        """A tournament legal stage its author deleted or unpublished in the game (cogs/forum_queue.py)."""
+        log_channel = await self.get_log_channel()
+        embed = discord.Embed(
+            title="Legal stage gone",
+            color=discord.Color.red(),
+            description=f"Stage `{name}` with code `{code}` is no longer in the pool: {why}"
+        )
+        await log_channel.send(embed=embed)
+        return True
+
     async def log_user(self, username, discord_id):
         log_channel = await self.get_log_channel()
         embed_color = discord.Color.blue()

@@ -244,9 +244,29 @@ class LevelHandler:
                 "channel_id": forum_channel.id,
                 "thread_id": post.thread.id,
             })
-        await self.dh.attach_posts_to_level(level_data['code'], posts)
+        if not await self.dh.attach_posts_to_level(level_data['code'], posts):
+            await self.delete_posts(posts)      # its author deleted or hid it meanwhile
+
+    async def delete_posts(self, posts):
+        """Deletes these forum threads ({thread_id, ...} each). Returns the ones Discord didn't delete."""
+        left = []
+        for entry in posts:
+            thread_id = entry.get("thread_id")
+            try:
+                # Discord archives a quiet thread after some days: the bot doesn't hold it any more and has to ask for it.
+                thread = self.bot.get_channel(thread_id) or await self.bot.fetch_channel(thread_id)
+                await thread.delete()
+            except discord.NotFound:
+                pass      # gone already
+            except discord.DiscordException as e:
+                print(f"[forum mirror] couldn't delete thread {thread_id}: {e}")
+                left.append(entry)
+        return left
 
     async def remove_level(self, code, user):
+        code = code.strip().upper()
+        if CODE_RE.match(code) and "-" not in code:
+            code = code[:4] + "-" + code[4:]
         level = await self.dh.get_level(code)
         if not level:
             return False
@@ -264,13 +284,7 @@ class LevelHandler:
         if posts is None:
             legacy_id = level.get('forum_post_id')
             posts = [{"thread_id": legacy_id}] if legacy_id else []
-        for entry in posts:
-            thread = self.bot.get_channel(entry.get("thread_id"))
-            if thread is not None:
-                try:
-                    await thread.delete()
-                except discord.HTTPException:
-                    pass
+        await self.delete_posts(posts)
 
         await self.dh.remove_level(code)
         return True

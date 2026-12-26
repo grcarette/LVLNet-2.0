@@ -67,12 +67,13 @@ class DataHandler:
         """Store the list of forum threads created for this level across every
         server it was mirrored to. Each entry is a dict of
         {guild_id, channel_id, thread_id}. Replaces the old single-thread
-        'forum_post_id' field; remove_level reads both shapes for back-compat."""
+        'forum_post_id' field; remove_level reads both shapes for back-compat.
+        False when the level was removed or hidden while it was being posted."""
         result = await self.level_collection.update_one(
-            {'code': level_code},
+            {'code': level_code, 'hidden': {'$ne': True}},
             {'$set': {'forum_posts': posts}}
         )
-        return result.modified_count
+        return result.matched_count > 0
 
     async def set_tourney_legality(self, level_code, is_legal):
         result = await self.level_collection.update_one(
@@ -122,6 +123,23 @@ class DataHandler:
         except Exception as e:
             await self.bot.logh.log_user_not_found(discord_id)
             return 'Unknown User'
+
+    async def name_seeded_user(self):
+        """A creator LVLNet credited through their linked game (api/links.py) starts with their name in the game,
+        marked `seeded`: gives one of them their Discord name, as everybody else has. Once, whatever Discord says."""
+        user = await self.user_collection.find_one({'seeded': True})
+        if user is None:
+            return None
+        username = user['username']
+        try:
+            username = (await self.bot.fetch_user(int(user['discord_id']))).display_name
+        except Exception as e:
+            print(f"[creators] no Discord name for {user['discord_id']}: {type(e).__name__}")
+        await self.user_collection.update_one(
+            {'_id': user['_id']},
+            {'$set': {'username': username}, '$unset': {'seeded': ''}},
+        )
+        return username
 
     async def register_all_users(self):
         all_creator_ids = await self.db.levels.distinct("creators")

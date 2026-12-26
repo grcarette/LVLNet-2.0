@@ -175,7 +175,7 @@ class Frame:
         Wy, yl = interp_weights((top - self.world_y(np.arange(Y0, Y1))) * src_ppu - 0.5, h, src_ppu / self.ppu)
         sub = img[yl:yl + Wy.shape[1], xl:xl + Wx.shape[1]]
         tmp = np.tensordot(Wy, sub, axes=(1, 0))  # (nY, w, 4)
-        out = np.einsum("yxc,Xx->yXc", tmp, Wx)
+        out = Wx @ tmp  # (nY, nX, 4)
         dst = self.canvas[Y0:Y1, X0:X1]
         self.canvas[Y0:Y1, X0:X1] = out[..., :3] + dst * (1.0 - out[..., 3:4])
 

@@ -12,6 +12,7 @@ from fastapi import HTTPException, Request
 from pymongo.errors import DuplicateKeyError
 
 from .db import db
+from .links import credit, discord_id, recredit
 
 logger = logging.getLogger("lvlnet.auth")
 
@@ -162,6 +163,7 @@ async def claim_for_compuch(gsid: str, user: str, steam: str) -> bool:
             "compuch",
             "Another compuch.gg account holds this game account. A compuch.gg admin can move it.",
         )
+    await credit(gsid)      # the levels uploaded from the game before it was linked
     return claimed
 
 
@@ -182,6 +184,7 @@ async def set_compuch_claim(gsid: str, user: str | None, steam: str = "") -> boo
             upsert=True,
         )
     await db.sessions.delete_many({"gsid": gsid})
+    await recredit(gsid, discord_id(before.get("user")) if before else None, discord_id(user))
     logger.info("gsid %s claim %s by a compuch.gg admin", gsid, "moved" if user else "freed")
     return before is not None
 

@@ -23,6 +23,13 @@ class ReviewUpdateRequest(BaseModel):
     under_review: bool
 
 
+class ListingRequest(BaseModel):
+    """PATCH /levels/{code}/listing: the level's author published it in the game (hidden false), or took it out of the
+    game's lists (true). mode: the kind of level they published it as, "party" or "challenge"."""
+    hidden: bool
+    mode: Optional[str] = None
+
+
 class CreatorLevelsRequest(BaseModel):
     """POST /levels/by-creators (compuch.gg's follows feed): the creators one player follows, by
     either identity LVLNet knows them by, and the oldest upload time wanted."""
