@@ -1,7 +1,9 @@
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from pymongo.errors import PyMongoError
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
@@ -19,6 +21,7 @@ from api.routes.versions import router as versions_router
 from api.utils import limiter
 from api.db import db
 from api.difficulty import nightly as difficulty_nightly
+from api.storage import is_full, router as storage_router, shrink_at_start
 
 
 @asynccontextmanager
@@ -134,9 +137,11 @@ async def lifespan(app: FastAPI):
         await load_stored_kit()
     except Exception as e:
         print(f"[render-kit] couldn't load the stored kit: {type(e).__name__}: {e}")
-    fitter = asyncio.create_task(difficulty_nightly())
+    jobs = [asyncio.create_task(difficulty_nightly()), asyncio.create_task(shrink_at_start())]
     yield
-    fitter.cancel()
+    for job in jobs:
+        job.cancel()
+    await asyncio.gather(*jobs, return_exceptions=True)
 
 
 app = FastAPI(title="LVLNet API", lifespan=lifespan)
@@ -144,8 +149,19 @@ app = FastAPI(title="LVLNet API", lifespan=lifespan)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
+
+@app.exception_handler(PyMongoError)
+async def database_error(request: Request, exc: PyMongoError):
+    """A write refused because the database is full says so (api/storage.py); any other database error stays a 500."""
+    if not is_full(exc):
+        raise exc
+    print(f"[storage] full: {request.method} {request.url.path} couldn't save")
+    return JSONResponse({"detail": {"reason": "full", "message": "LVLNet has no room left to save anything right now"}}, 503)
+
+
 # /auth/steam must be reachable at exactly that path (no extra prefix): every
 # route the client calls is unprefixed.
+app.include_router(storage_router)
 app.include_router(auth_router)
 app.include_router(difficulty_router)
 app.include_router(ghosts_router)

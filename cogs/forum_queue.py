@@ -73,7 +73,8 @@ class ForumQueue(commands.Cog):
         if level.get("image"):
             picture, filename = bytes(level["image"]["data"]), f"{code}.jpg"
         elif level.get("thumbnail"):
-            picture, filename = bytes(level["thumbnail"]["data"]), f"{code}.png"
+            jpeg = level["thumbnail"].get("content_type") == "image/jpeg"
+            picture, filename = bytes(level["thumbnail"]["data"]), f"{code}.{'jpg' if jpeg else 'png'}"
         mode = level.get("mode") or "party"
         level_data = {"code": code, "imgur_url": "", "name": level.get("name") or code, "creators": [], "mode": mode}
         author = level.get("author_name") or "a player"

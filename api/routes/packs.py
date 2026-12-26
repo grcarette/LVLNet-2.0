@@ -6,11 +6,11 @@ import string
 from fastapi import APIRouter, HTTPException, Request, Query, Form, File, UploadFile, Response, Depends
 from typing import Optional, List
 from datetime import datetime, timezone
-from bson.binary import Binary
 from PIL import Image, UnidentifiedImageError
 
 from ..db import db, client
 from ..scoring import wilson_lower_bound
+from ..storage import encode_thumbnail
 from ..auth import require_session, enforce_gsid
 from api.models.rating import VoteRequest
 from api.utils import limiter, require_api_key
@@ -28,7 +28,7 @@ MIN_PACK_LEVELS = 3
 
 # Thumbnails are normalized server-side: anything a client sends is decoded,
 # downscaled to fit within these bounds (aspect ratio preserved, never upscaled),
-# and re-encoded to PNG. Nothing the caller claims about the file is trusted.
+# and re-encoded (storage.encode_thumbnail). Nothing the caller claims about the file is trusted.
 MAX_THUMBNAIL_BYTES = 5 * 1024 * 1024  # 5 MB
 THUMBNAIL_BOUNDS = (1024, 768)
 
@@ -43,11 +43,12 @@ VALID_VOTE_VALUES = (1, -1, 0)
 
 
 async def _process_thumbnail(upload: UploadFile) -> dict:
-    """Read, validate, downscale, and re-encode an uploaded thumbnail to PNG.
+    """Read, validate, downscale, and re-encode an uploaded thumbnail (storage.encode_thumbnail:
+    JPEG, or PNG when it has see-through parts).
 
     The stored content_type is derived from the bytes we produce, not from anything
     the caller claimed, so it always matches. Re-encoding strips embedded scripts and
-    metadata, and the downscaled result is a few KB. Raises HTTPException(400) for
+    metadata. Raises HTTPException(400) for
     anything that isn't a decodable raster image or that exceeds the size cap. Animated
     inputs (e.g. GIF) are flattened to their first frame."""
     raw = await upload.read(MAX_THUMBNAIL_BYTES + 1)
@@ -65,16 +66,9 @@ async def _process_thumbnail(upload: UploadFile) -> dict:
             )
             img = img.convert("RGBA" if has_alpha else "RGB")
             img.thumbnail(THUMBNAIL_BOUNDS)  # preserves aspect ratio, only downscales
-
-            out = io.BytesIO()
-            img.save(out, format="PNG", optimize=True)
+            return encode_thumbnail(img)
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
         raise HTTPException(400, "Thumbnail must be a valid image file")
-
-    return {
-        "data": Binary(out.getvalue()),
-        "content_type": "image/png",
-    }
 
 
 def _generate_pack_id() -> str:

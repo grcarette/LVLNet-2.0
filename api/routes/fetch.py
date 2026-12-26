@@ -15,7 +15,8 @@ have failed it, or when nobody took it within QUEUE_MINUTES, it fails with the r
 Levels uploaded from the game (POST /levels/from-game) get their picture the same way: a "picture" job
 (queue_picture) whose result only adds the picture to the stored level. The level's picture_state says how
 it went: "queued", "done", "failed" (not drawable, such as a stage other than Blank Level, or no game
-fetched it) or "wrong_author" (the game says someone else made the level than the player who uploaded it).
+fetched it), "no_room" (LVLNet's storage was nearly full) or "wrong_author" (the game says someone else made
+the level than the player who uploaded it).
 A public level from the game waits for its forum post (forum_pending) until its picture is done or failed:
 the bot posts it then (cogs/forum_queue.py), and never a level whose author doesn't match.
 """
@@ -33,7 +34,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from PIL import Image
 from pydantic import BaseModel
 
-from .. import level_render
+from .. import level_render, storage
 from ..auth import require_session
 from ..db import db
 from ..utils import limiter, require_api_key
@@ -128,9 +129,11 @@ async def _picture_failed(job: dict, why: str, state: str = "failed"):
 
 async def queue_picture(code: str) -> bool:
     """Have a Barnyard game fetch a level uploaded from the game, so LVLNet can draw its picture. False when
-    this server can't draw pictures (no render kit). The level is marked picture_state "queued"."""
-    if not level_render.available():
-        await db.levels.update_one({"code": code}, {"$set": {"picture_state": "none"}})
+    this server can't draw pictures (no render kit) or has no room left for them (storage.py; picture_state
+    "no_room"). The level is marked picture_state "queued"."""
+    if not level_render.available() or not await storage.room_for_pictures():
+        state = "no_room" if level_render.available() else "none"
+        await db.levels.update_one({"code": code}, {"$set": {"picture_state": state}})
         return False
     if not await db.level_fetch_jobs.find_one({"code": code, "kind": "picture", "state": {"$in": ["queued", "fetching"]}}):
         now = _now()
@@ -159,6 +162,8 @@ async def request_level_by_code(request: Request, body: CodeLevelRequest):
         raise HTTPException(400, "creators must name at least one Discord ID")
     if not level_render.available():
         raise HTTPException(503, "Posting by code isn't set up on this server yet")
+    if not await storage.room_for_pictures():
+        raise HTTPException(503, "LVLNet's storage is nearly full, so it takes no new pictures right now")
 
     existing = await db.levels.find_one({"code": code}, {"hidden": 1, "creators": 1})
     if existing and not (existing.get("hidden") and not body.hidden and any(c in existing.get("creators", []) for c in body.creators)):
@@ -252,13 +257,11 @@ async def claim_fetch_job(request: Request, gsid: str = Depends(require_session)
 
 
 def _thumbnail(jpeg: bytes) -> dict:
-    """The stored thumbnail, as POST /levels/from-game makes them: PNG within THUMBNAIL_BOUNDS."""
+    """The stored thumbnail, as POST /levels/from-game makes them: within THUMBNAIL_BOUNDS, small (storage.py)."""
     with Image.open(io.BytesIO(jpeg)) as img:
         img = img.convert("RGB")
         img.thumbnail(THUMBNAIL_BOUNDS)
-        out = io.BytesIO()
-        img.save(out, format="PNG", optimize=True)
-    return {"data": Binary(out.getvalue()), "content_type": "image/png"}
+        return storage.encode_thumbnail(img)
 
 
 def _level_text(body: FetchResult) -> str:
