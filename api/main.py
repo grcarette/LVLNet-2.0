@@ -133,6 +133,18 @@ async def lifespan(app: FastAPI):
         )
     except Exception:
         pass
+    # Nearly everything looks a level up by its code: a page, a picture, a pack, an upload, a tournament's stagelist.
+    # Without this each of those reads every level. Not unique, and on its own: an old doubled code or a database that
+    # already has such an index under another name mustn't keep the ones above from being made.
+    try:
+        await db.levels.create_index([("code", 1)], name="levels_code")
+    except Exception as e:
+        print(f"[levels] no index on the code: {type(e).__name__}: {e}")
+    # The bot asks every few seconds who still needs their Discord name (handlers/data_handler.py, name_seeded_user).
+    try:
+        await db.users.create_index([("seeded", 1)], name="users_seeded", partialFilterExpression={"seeded": True})
+    except Exception as e:
+        print(f"[creators] no index on the names to look up: {type(e).__name__}: {e}")
     # One name per creator: two rows would list them twice (api/level_projection.py). On its own, so that rows from
     # before this index can't keep the ones above from being made.
     try:
