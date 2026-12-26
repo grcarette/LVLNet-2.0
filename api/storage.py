@@ -1,12 +1,13 @@
 """LVLNet's storage: what is stored small, what gives way when it runs low, and GET /health.
 
-The database plan has a hard limit (a free Atlas cluster: 512 MB of documents and indexes). At the limit the
-database still reads but refuses every write, so nobody can log in, and nothing that needs a login works: that
-stopped every upload on 2026-12-25, after the pictures of the levels uploaded from the game had filled it. So:
+The database plan has a hard limit on documents and indexes, all databases of the cluster together (Atlas free:
+512 MB, until 2026-12-26; Flex: 5 GB). At the limit the database still reads but refuses every write, so nobody can
+log in, and nothing that needs a login works: that stopped every upload on 2026-12-25, after the pictures of the
+levels uploaded from the game had filled it. So:
 
   - Thumbnails are stored as JPEG (encode_thumbnail), a fifth of the PNGs kept before. Each start converts the PNGs
     that are left (shrink_thumbnails). A thumbnail with see-through parts stays PNG.
-  - Within RESERVE_MB of the limit (STORAGE_LIMIT_MB, 512 unless set: raise it with the plan) LVLNet draws no more
+  - Within RESERVE_MB of the limit (STORAGE_LIMIT_MB, 5120 unless set: keep it at the plan's) LVLNet draws no more
     full pictures (room_for_pictures): a new level keeps the game's own thumbnail. Logins, votes and times go on.
   - A write refused for lack of room is a 503 {"reason": "full"}, not a bare 500 (main.py), and GET /health says so.
 
@@ -34,7 +35,7 @@ logger = logging.getLogger("lvlnet.storage")
 router = APIRouter(tags=["health"])
 
 MB = 1048576
-LIMIT_MB = float(os.getenv("STORAGE_LIMIT_MB", "512"))
+LIMIT_MB = float(os.getenv("STORAGE_LIMIT_MB", "5120"))
 RESERVE_MB = 40.0
 JPEG_QUALITY = 90
 USED_SECONDS = 60          # how long a measured size counts
@@ -255,7 +256,7 @@ async def _what_is_stored() -> dict:
 @limiter.limit("60/minute")
 async def health(request: Request):
     """Whether LVLNet can save. 200 {"status": "ok"}, or 503 with "full" (no room), "readonly" (the database refuses
-    writes for another reason) or "down" (no database). With it: used_mb of limit_mb, whether new full pictures are
+    writes for another reason) or "down" (it can't be read either). With it: used_mb of limit_mb, whether new full pictures are
     still stored, and what takes the room."""
     global _health
     async with _looking:   # one look at a time, however many ask
@@ -270,7 +271,12 @@ async def _look() -> dict:
         await db.health.update_one({"_id": "probe"}, {"$set": {"at": datetime.now(timezone.utc)}}, upsert=True)
         status = "ok"
     except PyMongoError as e:
-        status = "full" if is_full(e) else "readonly" if getattr(e, "code", None) is not None else "down"
+        status = "full" if is_full(e) else "readonly"
+        try:
+            await db.levels.find_one({}, {"_id": 1})
+        except PyMongoError:
+            status = "down"
+        logger.warning("health: %s: %s %s", status, type(e).__name__, getattr(e, "code", None))
     body = {"status": status, "limit_mb": LIMIT_MB}
     if status != "down":
         used = await used_mb()
