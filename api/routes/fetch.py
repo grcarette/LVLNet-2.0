@@ -44,7 +44,7 @@ from pydantic import BaseModel
 from .. import forum, level_render, storage
 from ..auth import require_session
 from ..db import db
-from ..links import same_player
+from ..links import someone_elses
 from ..utils import limiter, require_api_key
 from .packs import THUMBNAIL_BOUNDS, ensure_account, update_display_name
 
@@ -430,8 +430,7 @@ async def fetch_job_result(request: Request, job_id: str, body: FetchResult, gsi
     other_file = False
     if job.get("kind") in ("picture", "check"):
         level = await db.levels.find_one({"code": job["code"]}, {"image": 0, "thumbnail": 0})
-        fetched_author = (body.author_gsid or "").strip()
-        if level and fetched_author and level.get("author_gsid") and not await same_player(fetched_author, level["author_gsid"]):
+        if level and await someone_elses((body.author_gsid or "").strip(), level.get("author_gsid")):
             return {"state": "failed", "error": await _not_theirs(job, level)}
         if not level or (job["kind"] == "check" and _same_file(job, body)):      # removed meanwhile, or all is well
             await db.level_fetch_jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "done", "error": "", "updated_at": _now(), "lease_until": None}})

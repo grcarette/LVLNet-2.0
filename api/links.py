@@ -44,6 +44,15 @@ async def same_player(gsid: str, other: str) -> bool:
     return discord is not None and discord == await linked_discord(other)
 
 
+async def someone_elses(author: str, uploader: str | None) -> bool:
+    """Whether the game's author of a level and the player who uploaded it are two people. False when nothing tells:
+    the game's accounts got new ids (with dashes) when it changed servers, and an id from before that, on an old level,
+    can't be compared with today's."""
+    if not author or not uploader or ("-" in author) != ("-" in uploader):
+        return False
+    return not await same_player(author, uploader)
+
+
 async def name_creator(discord: int, name: str | None) -> None:
     """Gives a creator a name if LVLNet has none: without one a level still shows its game account."""
     try:
