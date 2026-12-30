@@ -52,6 +52,7 @@ MAX_STEP = 1.0
 B_LIMIT = 9.0
 EXPECTED_CAP = 20_000             # tries added up before the tail is closed off
 FIT_HOUR_UTC = 4
+RULES = 2                         # one more when the fit or what it counts changes: the ratings are then made again at the next start
 
 # The guess from the game's own counts. How many tries a first clear takes, by the share of a level's players
 # who finish it: ln(tries) = CURVE_A + CURVE_B * logit(share). Fitted 2026-12-30 on 304 levels with about one
@@ -336,7 +337,7 @@ async def run_fit() -> dict:
     summary = {
         "lambda": lam, "observations": sum(o[3] for o in data["obs"]), "levels": len(level_docs),
         "rated": sum(1 for d in level_docs if d["rated"]), "players": len(player_docs),
-        "seconds": round(time.monotonic() - started, 2), "fitted_at": now,
+        "seconds": round(time.monotonic() - started, 2), "fitted_at": now, "rules": RULES,
     }
     await db.difficulty_meta.replace_one({"_id": "fit"}, {"_id": "fit", **summary}, upsert=True)
     logger.info("difficulty fit: %s", {k: v for k, v in summary.items() if k != "fitted_at"})
@@ -349,7 +350,8 @@ async def current_lambda() -> float:
 
 
 async def nightly():
-    """Fits once a night at FIT_HOUR_UTC, and soon after a start when the last fit is over 26 h old.
+    """Fits once a night at FIT_HOUR_UTC, and soon after a start when the last fit is over 26 h old or
+    was made by other rules.
     One web process runs it; the lock document keeps two from overlapping."""
     await asyncio.sleep(60)
     while True:
@@ -359,7 +361,7 @@ async def nightly():
             if last is not None and last.tzinfo is None:
                 last = last.replace(tzinfo=timezone.utc)
             now = datetime.now(timezone.utc)
-            if last is None or now - last > timedelta(hours=26) or (now.hour == FIT_HOUR_UTC and now - last > timedelta(hours=20)):
+            if last is None or meta.get("rules") != RULES or now - last > timedelta(hours=26) or (now.hour == FIT_HOUR_UTC and now - last > timedelta(hours=20)):
                 lock = await db.difficulty_meta.find_one_and_update(
                     {"_id": "lock", "$or": [{"until": {"$lt": now}}, {"until": {"$exists": False}}]},
                     {"$set": {"until": now + timedelta(hours=1)}},
