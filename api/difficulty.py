@@ -52,7 +52,7 @@ MAX_STEP = 1.0
 B_LIMIT = 9.0
 EXPECTED_CAP = 20_000             # tries added up before the tail is closed off
 FIT_HOUR_UTC = 4
-RULES = 2                         # one more when the fit or what it counts changes: the ratings are then made again at the next start
+RULES = 3                         # one more when the fit or what it counts changes: the ratings are then made again at the next start
 
 # The guess from the game's own counts. How many tries a first clear takes, by the share of a level's players
 # who finish it: ln(tries) = CURVE_A + CURVE_B * logit(share). Fitted 2026-12-30 on 304 levels with about one
@@ -60,6 +60,7 @@ RULES = 2                         # one more when the fit or what it counts chan
 # three. The same numbers are in Barnyard's Recommender.cs (Hardness).
 CURVE_A, CURVE_B, CURVE_SPREAD = 4.54, -1.21, 3.0
 GUESS_TRIES, GUESS_PLAYERS = 25, 5
+CROWD_PLAYS = 300
 
 
 def _sigmoid(z: float) -> float:
@@ -77,11 +78,7 @@ def players_of(share, tried=0, plays=0):
     return max(least, tried or 0, (plays or 0) / 10.0)
 
 
-def guess_tries(attempts, successes, share, tried=0, plays=0):
-    """How many tries a first clear takes, from the game's own counts; None when they are too few to say.
-
-    With about one clear per finisher nobody played on after winning, and tries / clears is the answer.
-    Otherwise those two are mostly about speedrunners, and the share of players who finish stands in for them."""
+def _guess(attempts, successes, share, tried=0, plays=0):
     attempts = attempts or 0
     if attempts < GUESS_TRIES:
         return None
@@ -98,6 +95,18 @@ def guess_tries(attempts, successes, share, tried=0, plays=0):
     if once:
         return min(counted, CURVE_SPREAD * curve)      # one player's restarts can still hide in the tries
     return max(1.0, min(curve, attempts / finishers))
+
+
+def guess_tries(attempts, successes, share, tried=0, plays=0):
+    """How many tries a first clear takes, from the game's own counts; None when they say too little.
+
+    With about one clear per finisher nobody played on after winning, and tries / clears is the answer.
+    Otherwise those two are mostly about speedrunners, and the share of players who finish stands in for them.
+
+    A level with many plays had a casual crowd (the developers featured it, say), far weaker than the players
+    difficulty is meant for: that few of them finish says nothing. Only when even they find it easy, it is."""
+    tries = _guess(attempts, successes, share, tried, plays)
+    return None if tries is not None and (plays or 0) >= CROWD_PLAYS and tries >= EASY_BELOW else tries
 
 
 def start_b(counts, lam: float):
@@ -281,10 +290,11 @@ def build(rows):
         per_level_tries[code] = per_level_tries.get(code, 0) + n
         per_player_tries[gsid] = per_player_tries.get(gsid, 0) + n
         per_player_levels.setdefault(gsid, set()).add(code)
-    b0 = [0.0] * len(levels)
-    for code, l in levels.items():
-        seeded = start_b(seeds[code][1], LAMBDA0) if code in seeds else None
-        b0[l] = seeded if seeded is not None else 0.0
+    # A level the counts say nothing about starts as an average one (at 0 it would start as one of about 2 tries).
+    seeded = {l: start_b(seeds[code][1], LAMBDA0) for code, l in levels.items() if code in seeds}
+    known = [b for b in seeded.values() if b is not None]
+    average = sum(known) / len(known) if known else 0.0
+    b0 = [average if seeded.get(l) is None else seeded[l] for l in range(len(levels))]
     return {
         "players": players, "levels": levels, "obs": obs, "b0": b0,
         "level_players": {c: len(s) for c, s in per_level_players.items()},
