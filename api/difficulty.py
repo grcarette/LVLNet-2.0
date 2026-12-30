@@ -13,12 +13,16 @@ difficulties are stepped in turn, each against the other's newest values: steppi
 overshoots and settles into a two-step bounce far from the best fit (seen on made-up data).
 
 Guards against bad data:
-  - only a player's first 50 tries on a level count, so one grinder doesn't set a level's rating;
+  - a player's tries on a level count only up to their first clear, and only the first 50 of them. What
+    comes after a clear is speedrunning: hundreds of restarts that would make an easy level look hard and
+    its player weak, or repeated wins that would make a hard one look easy;
+  - tries made before the first ones sent here may hold a clear nobody told us of, so that player's
+    tries on that level don't count;
   - a level is "rated" once 5 or more players have tries on it; before that it shows as rough;
   - priors: theta ~ N(0, 1), so a new player sits at average until their tries say otherwise, and a
     player is "established" after 20 tries on 3 levels (until then their own tries-for-you use the
-    average); b ~ N(b0, 2^2), where b0 comes from the game's own Attempts and Successes counts that
-    the clients send along, so popular levels start close.
+    average); b ~ N(b0, 2^2), where b0 comes from what the game itself counts for the level and the
+    clients send along (guess_tries), so popular levels start close.
 
 What players see (never theta, anywhere):
   - a tier for the typical player (theta 0): under 5 expected tries Easy, 5 to 15 Medium, over 15 Hard;
@@ -48,6 +52,13 @@ B_LIMIT = 9.0
 EXPECTED_CAP = 300                # tries summed exactly before the tail is closed off
 FIT_HOUR_UTC = 4
 
+# The guess from the game's own counts. How many tries a first clear takes, by the share of a level's players
+# who finish it: ln(tries) = CURVE_A + CURVE_B * logit(share). Fitted 2026-12-30 on 304 levels with about one
+# clear per finisher, where tries / clears is just that number; it is right within a factor 3 for two levels in
+# three. The same numbers are in Barnyard's Recommender.cs (Hardness).
+CURVE_A, CURVE_B, CURVE_SPREAD = 4.54, -1.21, 3.0
+GUESS_TRIES, GUESS_PLAYERS = 25, 5
+
 
 def _sigmoid(z: float) -> float:
     if z >= 0:
@@ -57,13 +68,54 @@ def _sigmoid(z: float) -> float:
 
 
 def seed_b(attempts, successes):
-    """The level's starting difficulty from the game's own counts: the share of all tries that cleared,
-    read as one average player's first try. None without counts."""
+    """The level's starting difficulty from the game's tries and clears alone, from clients before 1.0.8 that
+    send nothing else: the share of all tries that cleared, read as one average player's first try. None
+    without counts."""
     if not attempts or attempts <= 0:
         return None
     s = min(max(successes or 0, 0), attempts)
     rate = (s + 1.0) / (attempts + 2.0)
     return max(-B_LIMIT, min(B_LIMIT, -math.log(rate / (1.0 - rate))))
+
+
+def players_of(share, tried=0, plays=0):
+    """About how many players the game's finish share is over. The game counts players only since some update,
+    so its count can be far too low: the share itself says more (0.6364 takes at least 11), as do the plays
+    (about 10 a player)."""
+    least = next((n for n in range(1, 400) if abs(round(share * n) / n - share) < 6e-5), 400)
+    return max(least, tried or 0, (plays or 0) / 10.0)
+
+
+def guess_tries(attempts, successes, share, tried=0, plays=0):
+    """How many tries a first clear takes, from the game's own counts; None when they are too few to say.
+
+    With about one clear per finisher nobody played on after winning, and tries / clears is the answer.
+    Otherwise those two are mostly about speedrunners, and the share of players who finish stands in for them."""
+    attempts = attempts or 0
+    if attempts < GUESS_TRIES:
+        return None
+    clears = min(max(successes or 0, 0), attempts)
+    share = min(max(share, 0.0), 1.0)
+    n = players_of(share, tried, plays)
+    finishers = max(1.0, share * n)
+    counted = (attempts + 2.0) / (clears + 1.0)
+    once = clears <= 1.5 * finishers + 0.5
+    if n < GUESS_PLAYERS:
+        return counted if once else None
+    f = (share * n + 1.0) / (n + 2.0)
+    curve = math.exp(CURVE_A + CURVE_B * math.log(f / (1.0 - f)))
+    if once:
+        return min(counted, CURVE_SPREAD * curve)      # one player's restarts can still hide in the tries
+    return max(1.0, min(curve, attempts / finishers))
+
+
+def start_b(counts, lam: float):
+    """A level's starting difficulty from the game's counts (attempts, successes, share, tried, plays), or None."""
+    attempts, successes, share, tried, plays = counts
+    if share is None:
+        return seed_b(attempts, successes)
+    tries = guess_tries(attempts, successes, share, tried, plays)
+    return None if tries is None else max(-B_LIMIT, min(B_LIMIT, gap_for(tries, lam)))
 
 
 def expected_tries(theta: float, b: float, lam: float) -> float:
@@ -151,8 +203,46 @@ def fit(observations, n_players, n_levels, b0):
     return theta, b, lam
 
 
+def _when(row) -> float:
+    at = row.get("at")
+    if at:
+        return float(at)
+    got = row.get("received_at")
+    return got.timestamp() if got is not None else 0.0
+
+
+def first_clears(rows):
+    """What counts of each player's visits to each level: {(player, level): [(try number, cleared 0/1)]}, up to the
+    first clear and MAX_TRY. Visits with friends show whether the level was already cleared, but don't count
+    themselves (difficulty is for 1 player)."""
+    visits = {}
+    for row in rows:
+        visits.setdefault((row["gsid"], row["code"]), []).append(row)
+    out = {}
+    for key, theirs in visits.items():
+        theirs.sort(key=_when)
+        made, kept = 0, []
+        for row in theirs:
+            if int(row.get("before") or 0) > made:
+                break       # tries we were never told of: they may have cleared it
+            tries = int(row.get("tries") or 0)
+            clears = [c for c in row.get("clears") or [] if 1 <= c <= tries]
+            last = min(clears) if clears else tries
+            if row.get("players", 1) == 1:
+                for i in range(1, last + 1):
+                    if made + i > MAX_TRY:
+                        break
+                    kept.append((made + i, 1 if clears and i == last else 0))
+            made += tries
+            if clears:
+                break
+        if kept:
+            out[key] = kept
+    return out
+
+
 def build(rows):
-    """From stored visit rows (1 player) to the fit's inputs and the counts shown with the result."""
+    """From stored visit rows to the fit's inputs and the counts shown with the result."""
     players, levels = {}, {}
     seeds = {}
     obs = []
@@ -161,33 +251,24 @@ def build(rows):
     per_player_tries = {}
     per_player_levels = {}
     for row in rows:
-        gsid, code = row["gsid"], row["code"]
         attempts = row.get("attempts")
-        if attempts and attempts > seeds.get(code, (0, 0))[0]:
-            seeds[code] = (attempts, row.get("successes") or 0)
-        before = max(0, int(row.get("before") or 0))
-        tries = int(row.get("tries") or 0)
-        clears = set(row.get("clears") or [])
-        counted = 0
-        p = l = None
-        for i in range(1, tries + 1):
-            k = before + i
-            if k > MAX_TRY:
-                break
-            if p is None:
-                p = players.setdefault(gsid, len(players))
-                l = levels.setdefault(code, len(levels))
-            obs.append((p, l, math.log(k), 1 if i in clears else 0))
-            counted += 1
-        if counted:
-            per_level_players.setdefault(code, set()).add(gsid)
-            per_level_tries[code] = per_level_tries.get(code, 0) + counted
-            per_player_tries[gsid] = per_player_tries.get(gsid, 0) + counted
-            per_player_levels.setdefault(gsid, set()).add(code)
+        if attempts:
+            # The counts with the share of finishers win over those without, then the newest (the highest).
+            rank = (row.get("finish") is not None, attempts)
+            if rank > seeds.get(row["code"], ((False, 0), None))[0]:
+                seeds[row["code"]] = (rank, (attempts, row.get("successes") or 0, row.get("finish"), row.get("tried") or 0, row.get("plays") or 0))
+    for (gsid, code), tries in first_clears(rows).items():
+        p = players.setdefault(gsid, len(players))
+        l = levels.setdefault(code, len(levels))
+        for k, cleared in tries:
+            obs.append((p, l, math.log(k), cleared))
+        per_level_players.setdefault(code, set()).add(gsid)
+        per_level_tries[code] = per_level_tries.get(code, 0) + len(tries)
+        per_player_tries[gsid] = per_player_tries.get(gsid, 0) + len(tries)
+        per_player_levels.setdefault(gsid, set()).add(code)
     b0 = [0.0] * len(levels)
     for code, l in levels.items():
-        s = seeds.get(code)
-        seeded = seed_b(*s) if s else None
+        seeded = start_b(seeds[code][1], LAMBDA0) if code in seeds else None
         b0[l] = seeded if seeded is not None else 0.0
     return {
         "players": players, "levels": levels, "obs": obs, "b0": b0,
@@ -198,12 +279,15 @@ def build(rows):
     }
 
 
+VISIT_FIELDS = {"_id": 0, "gsid": 1, "code": 1, "players": 1, "before": 1, "tries": 1, "clears": 1, "at": 1, "received_at": 1,
+                "attempts": 1, "successes": 1, "finish": 1, "tried": 1, "plays": 1}
+
+
 async def run_fit() -> dict:
-    """Reads every 1-player visit, fits, and replaces the stored results. Returns a summary."""
+    """Reads every visit, fits, and replaces the stored results. Returns a summary."""
     started = time.monotonic()
     rows = await db.tries.find(
-        {"players": 1},
-        {"_id": 0, "gsid": 1, "code": 1, "before": 1, "tries": 1, "clears": 1, "attempts": 1, "successes": 1},
+        {}, VISIT_FIELDS,
     ).to_list(length=None)
     data = build(rows)
     theta, b, lam = await asyncio.to_thread(

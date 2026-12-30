@@ -25,6 +25,7 @@ from ..db import db
 router = APIRouter(tags=["difficulty"])
 
 CODE = re.compile(r"^[A-Z0-9]{4}-[A-Z0-9]{4}$")
+KEPT_CLEARS = 500        # only the first one is used; a long speedrunning session can have thousands
 VISIT_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
@@ -42,11 +43,14 @@ class Visit(BaseModel):
     code: str
     players: int = Field(1, ge=1, le=4)
     before: int = Field(0, ge=0, le=1_000_000, description="the player's tries on this level before this visit")
-    tries: int = Field(..., ge=1, le=500)
-    clears: List[int] = Field(default_factory=list, max_length=500, description="which tries of this visit cleared, 1-based")
+    tries: int = Field(..., ge=1, le=100_000)
+    clears: List[int] = Field(default_factory=list, max_length=100_000, description="which tries of this visit cleared, 1-based")
     best: Optional[float] = Field(None, ge=0, le=36000, description="best clear time this visit, seconds")
     attempts: Optional[int] = Field(None, ge=0, description="the game's own Attempts count for the level")
     successes: Optional[int] = Field(None, ge=0, description="the game's own Successes count")
+    finish: Optional[float] = Field(None, ge=0, le=1, description="the game's share of players who finish the level")
+    tried: Optional[int] = Field(None, ge=0, description="the game's own count of players who tried it")
+    plays: Optional[int] = Field(None, ge=0, description="the game's own Played count")
     at: Optional[int] = Field(None, description="when the visit ended, unix seconds (the client's clock)")
 
 
@@ -71,8 +75,8 @@ async def post_tries(request: Request, body: TriesBatch, gsid: str = Depends(req
             raise HTTPException(400, "successes can't exceed attempts")
         doc = {
             "gsid": gsid, "visit_id": v.id, "code": _code(v.code), "players": v.players,
-            "before": v.before, "tries": v.tries, "clears": clears, "best": v.best,
-            "attempts": v.attempts, "successes": v.successes, "at": v.at, "received_at": now,
+            "before": v.before, "tries": v.tries, "clears": clears[:KEPT_CLEARS], "best": v.best,
+            "attempts": v.attempts, "successes": v.successes, "finish": v.finish, "tried": v.tried, "plays": v.plays, "at": v.at, "received_at": now,
         }
         ops.append(UpdateOne({"gsid": gsid, "visit_id": v.id}, {"$setOnInsert": doc}, upsert=True))
     result = await db.tries.bulk_write(ops, ordered=False)
@@ -100,6 +104,9 @@ class LevelCounts(BaseModel):
     code: str
     attempts: Optional[int] = Field(None, ge=0)
     successes: Optional[int] = Field(None, ge=0)
+    finish: Optional[float] = Field(None, ge=0, le=1)
+    tried: Optional[int] = Field(None, ge=0)
+    plays: Optional[int] = Field(None, ge=0)
 
 
 class DifficultyQuery(BaseModel):
@@ -127,7 +134,7 @@ async def post_difficulty(request: Request, body: DifficultyQuery, gsid: Optiona
         if d is not None:
             b, rated = float(d["b"]), bool(d.get("rated"))
         else:
-            b, rated = model.seed_b(item.attempts, item.successes), False
+            b, rated = model.start_b((item.attempts, item.successes, item.finish, item.tried, item.plays), lam), False
             if b is None:
                 continue
         entry = {"tier": model.tier(model.expected_tries(0.0, b, lam)), "rated": rated}
