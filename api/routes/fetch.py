@@ -47,7 +47,7 @@ from ..catalog import levels
 from ..db import db
 from ..links import someone_elses
 from ..memo import Memo
-from ..utils import limiter, require_api_key
+from ..utils import PICTURES_LIMIT, caller, limiter, require_api_key
 from .packs import THUMBNAIL_BOUNDS, ensure_account, update_display_name
 
 router = APIRouter(tags=["fetch"])
@@ -282,9 +282,9 @@ async def level_by_code_status(request: Request, job_id: str):
 
 
 @router.get("/levels/{code}/image")
-@limiter.limit("120/minute")
+@limiter.limit(PICTURES_LIMIT, key_func=caller)
 async def get_level_image(request: Request, code: str):
-    """A code-posted level's full picture (JPEG, up to 2048 px a side). Imgur levels have none: 404."""
+    """A level's full picture (JPEG, up to 2048 px a side). 404 while it only has an Imgur link."""
     await levels.ready()
     level = levels.find(code)
     picture = await pictures.load(db, code, "image") if level and level.get("image") else None

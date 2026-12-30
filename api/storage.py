@@ -223,6 +223,11 @@ async def room_for_pictures() -> bool:
     return used is None or used < LIMIT_MB - RESERVE_MB
 
 
+def _links() -> dict:
+    left = levels.only_linked()
+    return {"only_linked": len(left), "links_without_picture": sum(1 for level in left if level.get("copy_failed"))}
+
+
 async def _what_is_stored() -> dict:
     """The biggest collections, and how much of the levels is pictures. Kept for a while."""
     global _details
@@ -241,6 +246,7 @@ async def _what_is_stored() -> dict:
         "biggest_mb": dict(sorted(sizes.items(), key=lambda kv: -kv[1])[:6]),
         "other_databases_mb": None if used is None else round(max(0.0, used - sum(sizes.values())), 1),
         "levels": levels.counts(),
+        **_links(),
     }
     _details = (time.monotonic(), found)
     return found

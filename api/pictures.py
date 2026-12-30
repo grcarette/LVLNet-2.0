@@ -21,7 +21,7 @@ logger = logging.getLogger("lvlnet.pictures")
 PICTURES = "level_pictures"
 KINDS = ("image", "thumbnail")
 SETTLE_SECONDS = 300
-KEPT_MB = 64
+KEPT_MB = 128
 _INSIDE = {"$or": [{f"{kind}.data": {"$exists": True}} for kind in KINDS]}
 
 apart = False         # new pictures go into level_pictures
@@ -54,6 +54,16 @@ class _Kept:
 
 _kept = _Kept()
 _changes = 0          # one more with every picture stored or dropped
+
+
+def link_of(level: dict) -> str:
+    return (level.get("imgur_url") or "").strip()
+
+
+def has_own(level: dict) -> bool:
+    """Whether the picture stored for a level is the one to show: not when it was copied (copies.py) from a link the
+    level no longer has."""
+    return level.get("image") is not None and level.get("image_from", link_of(level)) == link_of(level)
 
 
 def _key(code: str, kind: str) -> str:

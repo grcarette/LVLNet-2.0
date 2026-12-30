@@ -19,7 +19,7 @@ from api.routes.levels import router as levels_router
 from api.routes.times import router as times_router
 from api.routes.versions import router as versions_router
 from api.utils import limiter
-from api import pictures
+from api import copies, pictures
 from api.catalog import levels, warm
 from api.db import db
 from api.difficulty import nightly as difficulty_nightly
@@ -29,7 +29,8 @@ from api.storage import is_full, router as storage_router, shrink_at_start
 
 
 async def tidy_pictures():
-    """The stored thumbnails small, then every picture out of the levels (storage.py, pictures.py): both happen once."""
+    """The stored thumbnails small, then every picture out of the levels (storage.py, pictures.py): both happen once.
+    Then, for as long as this runs, copies of the pictures that levels only link to (copies.py)."""
     await shrink_at_start()
     try:
         if await pictures.move_all(db):
@@ -38,6 +39,7 @@ async def tidy_pictures():
         raise
     except Exception as e:
         print(f"[pictures] moving them stopped; the next start goes on: {type(e).__name__}: {e}")
+    await copies.keep_copying()
 
 
 @asynccontextmanager

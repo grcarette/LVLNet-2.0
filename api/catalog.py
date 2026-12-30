@@ -14,6 +14,8 @@ view() is what the clients get for a level:
     when one of them has none yet and the author isn't among the named ones: the two are the same person, often under
     two names. An organizer's hidden upload credited by name only gives {id: null, username: author_name}.
   * thumbnailUrl, imageUrl: null without such a picture.
+  * imgur_url: empty when the level has its own picture. Every client takes the link first when there is one, and Imgur
+    can't be reached from everywhere (copies.py).
 """
 import asyncio
 import gzip
@@ -28,6 +30,7 @@ from pymongo.errors import PyMongoError
 
 from .db import db
 from .level_store import REMOVALS
+from .pictures import has_own, link_of
 
 logger = logging.getLogger("lvlnet.catalog")
 
@@ -38,7 +41,7 @@ BACK_OFF_SECONDS = 10
 PATIENCE_SECONDS = 4                 # with a database that doesn't answer, when there are levels to show
 SHOWN = ("name", "code", "imgur_url", "mode", "tournament_legal")
 FIELDS = {**{f: 1 for f in SHOWN}, "hidden": 1, "under_review": 1, "creators": 1, "author_gsid": 1, "author_name": 1, "changed": 1,
-          "picture_state": 1, "image.content_type": 1, "image.size": 1, "thumbnail.content_type": 1, "thumbnail.size": 1}
+          "picture_state": 1, "image_from": 1, "copy_failed": 1, "image.content_type": 1, "image.size": 1, "thumbnail.content_type": 1, "thumbnail.size": 1}
 
 
 def _fold(name) -> str:
@@ -203,6 +206,8 @@ class Levels:
             elif level.get("author_name") is not None:
                 creators.append({"id": None, "username": level["author_name"]})
         out = {field: value for field, value in level.items() if field in SHOWN}
+        if out.get("imgur_url") and has_own(level):
+            out["imgur_url"] = ""
         out["hidden"] = bool(level.get("hidden"))
         out["under_review"] = bool(level.get("under_review"))
         out["thumbnailUrl"] = f"/levels/{code}/thumbnail" if level.get("thumbnail") is not None else None
@@ -241,6 +246,11 @@ class Levels:
             parts.extend(json.dumps(self.view(level), ensure_ascii=False, separators=(",", ":")) for level in levels[i:i + 500])
             await asyncio.sleep(0)
         return (version, *await asyncio.to_thread(_packed, parts))
+
+    def only_linked(self) -> list:
+        """The levels whose picture is only a link so far."""
+        return [level for level in self.by_id.values()
+                if link_of(level) and not has_own(level) and level.get("picture_state") != "wrong_author"]
 
     def counts(self) -> dict:
         """How many levels there are, and how much of them is pictures (GET /health)."""

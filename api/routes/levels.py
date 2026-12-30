@@ -11,14 +11,14 @@ from fastapi import (
 )
 from typing import List, Optional
 
-from .. import forum, level_store, pictures
+from .. import copies, forum, level_store, pictures
 from ..auth import enforce_gsid, require_session
 from ..db import db
 from ..imgur import get_imgur_data
 from ..catalog import levels
 from ..links import linked_discord, name_creator
 from api.models.level import LevelCreateRequest
-from api.utils import limiter, require_api_key, has_api_key
+from api.utils import PICTURES_LIMIT, caller, limiter, require_api_key, has_api_key
 from api.models.level import (
     LevelCreateRequest, LegalityUpdateRequest, ReviewUpdateRequest, HiddenLevelRequest,
     CreatorLevelsRequest, ListingRequest,
@@ -182,10 +182,10 @@ async def set_level_review(
 
 
 @router.get("/{code}/thumbnail")
-@limiter.limit("120/minute")
+@limiter.limit(PICTURES_LIMIT, key_func=caller)
 async def get_level_thumbnail(request: Request, code: str):
-    """Serve a game-created level's stored thumbnail. Imgur-sourced levels have no
-    stored thumbnail (they use `imgur_url`); those return 404 here."""
+    """Serve a level's stored thumbnail. A level posted with an Imgur link has none
+    until its picture was copied (copies.py); it returns 404 until then."""
     await levels.ready()
     level = levels.find(code)
     picture = await pictures.load(db, code, "thumbnail") if level and level.get("thumbnail") else None
@@ -262,6 +262,7 @@ async def _upload_one(body: LevelCreateRequest):
             }
             await level_store.update(db, {"code": code}, {"$set": update})
             levels.stale()
+            copies.wake()
             return {
                 "code": code,
                 "created": False,
@@ -283,6 +284,7 @@ async def _upload_one(body: LevelCreateRequest):
     }
     await level_store.insert(db, level_doc)
     levels.stale()
+    copies.wake()
     return {
         "code": code,
         "name": level_doc["name"],
@@ -604,6 +606,7 @@ async def create_hidden_level(request: Request, body: HiddenLevelRequest):
             update["$unset"] = {"author_name": ""}
         await level_store.update(db, {"code": code}, update)
         levels.stale()
+        copies.wake()
         return {"code": code, "name": name, "hidden": True, "created": False}
 
     level_doc = {
@@ -616,4 +619,5 @@ async def create_hidden_level(request: Request, body: HiddenLevelRequest):
         level_doc["author_name"] = author_name
     await level_store.insert(db, level_doc)
     levels.stale()
+    copies.wake()
     return {"code": code, "name": name, "hidden": True, "created": True}

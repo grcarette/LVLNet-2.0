@@ -1,12 +1,21 @@
 import os
 import secrets
 
-from fastapi import Security, HTTPException, status
+from fastapi import HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
 limiter = Limiter(key_func=get_remote_address)
+
+# Pictures are asked for many at a time (a level browser scrolling), so everybody has a limit of their own: behind
+# Railway every request comes from its proxies, which name the caller in X-Real-IP (and replace one a caller sends).
+PICTURES_LIMIT = "1500/minute"
+
+
+def caller(request: Request) -> str:
+    return request.headers.get("X-Real-IP") or get_remote_address(request)
+
 
 # API key auth for privileged pack write operations (create / update / delete).
 # Callers send the secret in the `X-API-Key` request header. The expected value
