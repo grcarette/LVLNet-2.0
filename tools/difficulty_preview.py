@@ -17,12 +17,6 @@ sys.path.insert(0, str(ROOT))
 sys.modules["api.db"] = types.SimpleNamespace(db=None)      # the model only: no .env, no second connection
 from api import difficulty as model                         # noqa: E402
 
-SCALES = ((model.EASY_BELOW, model.HARD_ABOVE), (20.0, 100.0))
-
-
-def tier(expected, scale):
-    return "easy" if expected < scale[0] else "medium" if expected <= scale[1] else "hard"
-
 
 def main():
     uri = input("Connection string: ").strip()
@@ -39,16 +33,15 @@ def main():
     print("%d visits, %d levels now, %d with the new rules, rated: %d now, %d new" % (
         len(rows), len(now), len(new), sum(1 for d in now.values() if d.get("rated")), sum(1 for e in new.values() if e[1])))
     print("long visits (over 500 tries): %d" % sum(1 for r in rows if (r.get("tries") or 0) > 500))
-    for scale in SCALES:
-        count = collections.Counter(tier(e[0], scale) for e in new.values() if e[1])
-        print("rated levels, Easy under %g tries, Hard over %g: easy %d, medium %d, hard %d" % (*scale, count["easy"], count["medium"], count["hard"]))
+    count = collections.Counter(model.tier(e[0]) for e in new.values() if e[1])
+    print("rated levels: easy %d, medium %d, hard %d, extreme %d" % tuple(count[t] for t in ("easy", "medium", "hard", "extreme")))
     print("\nRated levels (tier now -> new, tries a typical player needs now -> new, players):")
     codes = [c for c in set(now) | set(new) if (now.get(c) or {}).get("rated") or (c in new and new[c][1])]
     for code in sorted(codes, key=lambda c: new[c][0] if c in new else 1e9):
         old, e = now.get(code), new.get(code)
         was = old["tier"] if old and old.get("rated") else "-"
-        will = tier(e[0], SCALES[0]) if e and e[1] else "-"
-        print("%s %-9s %-6s -> %-6s %7s -> %-7s %3s  %s" % (
+        will = model.tier(e[0]) if e and e[1] else "-"
+        print("%s %-9s %-7s -> %-7s %7s -> %-7s %3s  %s" % (
             "*" if was != will else " ", code, was, will, "%.1f" % old["expected"] if old else "-", "%.1f" % e[0] if e else "-", e[2] if e else 0, names.get(code) or ""))
 
 

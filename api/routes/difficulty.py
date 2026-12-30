@@ -117,7 +117,8 @@ class DifficultyQuery(BaseModel):
 @router.post("/difficulty")
 @limiter.limit("120/minute")
 async def post_difficulty(request: Request, body: DifficultyQuery, gsid: Optional[str] = Depends(optional_session)):
-    """Per level: {tier: easy|medium|hard, rated: bool, triesForYou?: int}. A level LVLNet has no tries
+    """Per level: {tier: easy|medium|hard, extreme?: true, rated: bool, triesForYou?: int}. An extreme level says
+    "hard" as well, because Barnyard before 1.0.8 knows only three tiers. A level LVLNet has no tries
     for gets a rough tier from the game's own counts sent with it (rated false); with neither, it is
     left out. triesForYou comes only with a session."""
     if body.players != 1:
@@ -137,7 +138,10 @@ async def post_difficulty(request: Request, body: DifficultyQuery, gsid: Optiona
             b, rated = model.start_b((item.attempts, item.successes, item.finish, item.tried, item.plays), lam), False
             if b is None:
                 continue
-        entry = {"tier": model.tier(model.expected_tries(0.0, b, lam)), "rated": rated}
+        how = model.tier(model.expected_tries(0.0, b, lam))
+        entry = {"tier": "hard" if how == "extreme" else how, "rated": rated}
+        if how == "extreme":
+            entry["extreme"] = True
         if gsid:
             entry["triesForYou"] = max(1, int(round(model.expected_tries(theta, b, lam))))
         out[code] = entry

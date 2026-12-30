@@ -13,7 +13,7 @@ difficulties are stepped in turn, each against the other's newest values: steppi
 overshoots and settles into a two-step bounce far from the best fit (seen on made-up data).
 
 Guards against bad data:
-  - a player's tries on a level count only up to their first clear, and only the first 50 of them. What
+  - a player's tries on a level count only up to their first clear, and only the first 1000 of them. What
     comes after a clear is speedrunning: hundreds of restarts that would make an easy level look hard and
     its player weak, or repeated wins that would make a hard one look easy;
   - tries made before the first ones sent here may hold a clear nobody told us of, so that player's
@@ -25,7 +25,8 @@ Guards against bad data:
     clients send along (guess_tries), so popular levels start close.
 
 What players see (never theta, anywhere):
-  - a tier for the typical player (theta 0): under 5 expected tries Easy, 5 to 15 Medium, over 15 Hard;
+  - a tier for the typical player (theta 0), by expected tries (the owner's numbers, 2026-12-30): under 20
+    Easy, to 200 Medium, to 600 Hard, over that Extreme;
   - "about N tries for you": the expected number of tries to the first clear, from a fresh start, at
     the player's theta.
 """
@@ -39,17 +40,17 @@ from .db import db
 
 logger = logging.getLogger("lvlnet.difficulty")
 
-MAX_TRY = 50
+MAX_TRY = 1000                    # telling 200 tries from 600 needs more than the first 50
 MIN_PLAYERS_RATED = 5
 ESTABLISHED_TRIES, ESTABLISHED_LEVELS = 20, 3
-EASY_BELOW, HARD_ABOVE = 5.0, 15.0
+EASY_BELOW, HARD_ABOVE, EXTREME_ABOVE = 20.0, 200.0, 600.0
 SKILL_WINDOW = (3.0, 15.0)        # For My Skill: levels you'd clear in about 3 to 15 tries
 THETA_SD, B_SD = 1.0, 2.0
 LAMBDA0, LAMBDA_SD = 0.3, 1.0
 ITERATIONS = 60                   # 40 reach the best fit on made-up data (2 s for 136k tries)
 MAX_STEP = 1.0
 B_LIMIT = 9.0
-EXPECTED_CAP = 300                # tries summed exactly before the tail is closed off
+EXPECTED_CAP = 20_000             # tries added up before the tail is closed off
 FIT_HOUR_UTC = 4
 
 # The guess from the game's own counts. How many tries a first clear takes, by the share of a level's players
@@ -65,17 +66,6 @@ def _sigmoid(z: float) -> float:
         return 1.0 / (1.0 + math.exp(-z))
     e = math.exp(z)
     return e / (1.0 + e)
-
-
-def seed_b(attempts, successes):
-    """The level's starting difficulty from the game's tries and clears alone, from clients before 1.0.8 that
-    send nothing else: the share of all tries that cleared, read as one average player's first try. None
-    without counts."""
-    if not attempts or attempts <= 0:
-        return None
-    s = min(max(successes or 0, 0), attempts)
-    rate = (s + 1.0) / (attempts + 2.0)
-    return max(-B_LIMIT, min(B_LIMIT, -math.log(rate / (1.0 - rate))))
 
 
 def players_of(share, tried=0, plays=0):
@@ -112,23 +102,37 @@ def guess_tries(attempts, successes, share, tried=0, plays=0):
 def start_b(counts, lam: float):
     """A level's starting difficulty from the game's counts (attempts, successes, share, tried, plays), or None."""
     attempts, successes, share, tried, plays = counts
-    if share is None:
-        return seed_b(attempts, successes)
-    tries = guess_tries(attempts, successes, share, tried, plays)
+    if share is None:       # clients before 1.0.8 send only the tries and clears
+        tries = (attempts + 2.0) / (min(max(successes or 0, 0), attempts) + 1.0) if attempts else None
+    else:
+        tries = guess_tries(attempts, successes, share, tried, plays)
     return None if tries is None else max(-B_LIMIT, min(B_LIMIT, gap_for(tries, lam)))
+
+
+def _steps(tries: int):
+    """Tries 1 to `tries` as (first, last) runs: one by one up to 20, then in runs of about 5%, over which ln k hardly moves."""
+    k = 1
+    while k <= tries:
+        last = min(tries, k + max(1, k // 20) - 1)
+        yield k, last
+        k = last + 1
+
+
+STEPS = [(math.log((a + z) / 2.0), z - a + 1) for a, z in _steps(EXPECTED_CAP)]
 
 
 def expected_tries(theta: float, b: float, lam: float) -> float:
     """Expected tries to the first clear from try 1, with the learning term."""
     survive, total = 1.0, 0.0
     p = 0.0
-    for k in range(1, EXPECTED_CAP + 1):
-        total += survive
-        p = _sigmoid(theta - b + lam * math.log(k))
-        survive *= 1.0 - p
+    for lk, n in STEPS:
+        p = max(_sigmoid(theta - b + lam * lk), 1e-9)
+        left = survive * (1.0 - p) ** n
+        total += (survive - left) / p
+        survive = left
         if survive < 1e-6:
             return total
-    return total + survive / max(p, 1e-6)
+    return total + survive / p
 
 
 def tier(expected: float) -> str:
@@ -136,7 +140,7 @@ def tier(expected: float) -> str:
         return "easy"
     if expected <= HARD_ABOVE:
         return "medium"
-    return "hard"
+    return "hard" if expected <= EXTREME_ABOVE else "extreme"
 
 
 def gap_for(expected_target: float, lam: float) -> float:
@@ -152,7 +156,7 @@ def gap_for(expected_target: float, lam: float) -> float:
 
 
 def fit(observations, n_players, n_levels, b0):
-    """observations: (player index, level index, ln k, cleared 0/1). b0: each level's prior mean.
+    """observations: (player index, level index, ln k, tries, clears), a run of tries with about the same k in one. b0: each level's prior mean.
     Returns (theta list, b list, lambda)."""
     theta = [0.0] * n_players
     b = list(b0)
@@ -162,10 +166,10 @@ def fit(observations, n_players, n_levels, b0):
         # The players' skills against the levels as they stand.
         g_t = [0.0] * n_players
         h_t = [0.0] * n_players
-        for p, l, lk, y in observations:
+        for p, l, lk, n, y in observations:
             q = _sigmoid(theta[p] - b[l] + lam * lk)
-            g_t[p] += y - q
-            h_t[p] += q * (1.0 - q)
+            g_t[p] += y - n * q
+            h_t[p] += n * q * (1.0 - q)
         biggest = 0.0
         for p in range(n_players):
             step = (g_t[p] - theta[p] * inv_t) / (h_t[p] + inv_t)
@@ -176,10 +180,10 @@ def fit(observations, n_players, n_levels, b0):
         g_b = [0.0] * n_levels
         h_b = [0.0] * n_levels
         g_l = h_l = 0.0
-        for p, l, lk, y in observations:
+        for p, l, lk, n, y in observations:
             q = _sigmoid(theta[p] - b[l] + lam * lk)
-            r = y - q
-            w = q * (1.0 - q)
+            r = y - n * q
+            w = n * q * (1.0 - q)
             g_b[l] -= r
             h_b[l] += w
             g_l += r * lk
@@ -212,8 +216,8 @@ def _when(row) -> float:
 
 
 def first_clears(rows):
-    """What counts of each player's visits to each level: {(player, level): [(try number, cleared 0/1)]}, up to the
-    first clear and MAX_TRY. Visits with friends show whether the level was already cleared, but don't count
+    """What counts of each player's visits to each level: {(player, level): [(first try, last try, cleared 0/1)]}, up to
+    the first clear and MAX_TRY. Visits with friends show whether the level was already cleared, but don't count
     themselves (difficulty is for 1 player)."""
     visits = {}
     for row in rows:
@@ -223,22 +227,30 @@ def first_clears(rows):
         theirs.sort(key=_when)
         made, kept = 0, []
         for row in theirs:
-            if int(row.get("before") or 0) > made:
+            if int(row.get("before") or 0) > made or made >= MAX_TRY:
                 break       # tries we were never told of: they may have cleared it
             tries = int(row.get("tries") or 0)
             clears = [c for c in row.get("clears") or [] if 1 <= c <= tries]
-            last = min(clears) if clears else tries
-            if row.get("players", 1) == 1:
-                for i in range(1, last + 1):
-                    if made + i > MAX_TRY:
-                        break
-                    kept.append((made + i, 1 if clears and i == last else 0))
+            last = made + (min(clears) if clears else tries)
+            if row.get("players", 1) == 1 and last > made:
+                kept.append((made + 1, min(last, MAX_TRY), 1 if clears and last <= MAX_TRY else 0))
             made += tries
             if clears:
                 break
         if kept:
             out[key] = kept
     return out
+
+
+def _runs(first: int, last: int, cleared: int):
+    """One visit's tries as the fit's (ln k, tries, clears), the clear on its own."""
+    fails = last - cleared
+    for a, z in _steps(fails):
+        a = max(a, first)
+        if a <= z:
+            yield math.log((a + z) / 2.0), z - a + 1, 0
+    if cleared:
+        yield math.log(last), 1, 1
 
 
 def build(rows):
@@ -257,14 +269,16 @@ def build(rows):
             rank = (row.get("finish") is not None, attempts)
             if rank > seeds.get(row["code"], ((False, 0), None))[0]:
                 seeds[row["code"]] = (rank, (attempts, row.get("successes") or 0, row.get("finish"), row.get("tried") or 0, row.get("plays") or 0))
-    for (gsid, code), tries in first_clears(rows).items():
+    for (gsid, code), visits in first_clears(rows).items():
         p = players.setdefault(gsid, len(players))
         l = levels.setdefault(code, len(levels))
-        for k, cleared in tries:
-            obs.append((p, l, math.log(k), cleared))
+        n = 0
+        for first, last, cleared in visits:
+            n += last - first + 1
+            obs.extend((p, l, lk, tries, y) for lk, tries, y in _runs(first, last, cleared))
         per_level_players.setdefault(code, set()).add(gsid)
-        per_level_tries[code] = per_level_tries.get(code, 0) + len(tries)
-        per_player_tries[gsid] = per_player_tries.get(gsid, 0) + len(tries)
+        per_level_tries[code] = per_level_tries.get(code, 0) + n
+        per_player_tries[gsid] = per_player_tries.get(gsid, 0) + n
         per_player_levels.setdefault(gsid, set()).add(code)
     b0 = [0.0] * len(levels)
     for code, l in levels.items():
@@ -320,7 +334,7 @@ async def run_fit() -> dict:
     await db.level_difficulty.delete_many({"players": 1, "fitted_at": {"$lt": now}})
     await db.player_skill.delete_many({"fitted_at": {"$lt": now}})
     summary = {
-        "lambda": lam, "observations": len(data["obs"]), "levels": len(level_docs),
+        "lambda": lam, "observations": sum(o[3] for o in data["obs"]), "levels": len(level_docs),
         "rated": sum(1 for d in level_docs if d["rated"]), "players": len(player_docs),
         "seconds": round(time.monotonic() - started, 2), "fitted_at": now,
     }
