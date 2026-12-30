@@ -15,6 +15,8 @@ import logging
 
 from pymongo.errors import DuplicateKeyError
 
+from . import level_store
+from .catalog import levels
 from .db import db
 
 logger = logging.getLogger("lvlnet.links")
@@ -53,36 +55,45 @@ async def someone_elses(author: str, uploader: str | None) -> bool:
     return not await same_player(author, uploader)
 
 
-async def name_creator(discord: int, name: str | None) -> None:
-    """Gives a creator a name if LVLNet has none: without one a level still shows its game account."""
+async def name_creator(discord: int, name: str | None, seeded: bool = True) -> None:
+    """Gives a creator a name if LVLNet has none: without one a level still shows its game account. seeded: the bot
+    puts Discord's in its place."""
+    await levels.ready()
+    if levels.names.get(discord):
+        return
     try:
-        await db.users.update_one(
-            {"discord_id": discord},
-            {"$setOnInsert": {"discord_id": discord, "username": (name or "").strip() or "Player", "seeded": True}},
-            upsert=True,
-        )
+        new = {"discord_id": discord, "username": (name or "").strip() or "Player", **({"seeded": True} if seeded else {})}
+        await level_store.name_user(db, {"discord_id": discord}, {"$setOnInsert": new}, upsert=True)
+        levels.stale()
     except DuplicateKeyError:
         pass      # named at the same moment by another request
 
 
 async def credit(gsid: str) -> int:
     """Credits the levels `gsid` uploaded from the game to its Discord account, if it is linked. How many."""
-    waiting = {"author_gsid": gsid, **UNCREDITED}
-    level = await db.levels.find_one(waiting, {"author_name": 1})
+    await levels.ready()
+    level = next((level for level in map(levels.by_id.get, levels.by_gsid.get(gsid, ())) if _uncredited(level)), None)
     discord = await linked_discord(gsid) if level else None
     if discord is None:
         return 0
     await name_creator(discord, level.get("author_name"))
-    return (await db.levels.update_many(waiting, {"$set": {"creators": [discord]}})).modified_count
+    done = await level_store.update_many(db, {"author_gsid": gsid, **UNCREDITED}, {"$set": {"creators": [discord]}})
+    levels.stale()
+    return done.modified_count
+
+
+def _uncredited(level: dict) -> bool:
+    return not level.get("creators") and level.get("picture_state") != "wrong_author"      # UNCREDITED
 
 
 async def recredit(gsid: str, old: int | None, new: int | None) -> None:
     """An admin gave the game account to another compuch.gg account, or freed it (new None): the levels that were
     credited through the old one follow. A level posted by its code keeps the creators picked for it."""
     if old is not None and old != new:
-        await db.levels.update_many(
-            {"author_gsid": gsid, "source": {"$ne": "code"}, "creators": [old]}, {"$set": {"creators": []}}
+        await level_store.update_many(
+            db, {"author_gsid": gsid, "source": {"$ne": "code"}, "creators": [old]}, {"$set": {"creators": []}}
         )
+        levels.stale()
     await credit(gsid)
 
 
@@ -90,8 +101,11 @@ async def credit_all() -> int:
     """Every level uploaded from the game whose author is linked by now: each start (main.py)."""
     done = 0
     try:
-        for gsid in await db.levels.distinct("author_gsid", {"author_gsid": {"$nin": [None, ""]}, **UNCREDITED}):
-            done += await credit(gsid)
+        await levels.ready()
+        waiting = {level["author_gsid"] for level in levels.by_id.values() if level.get("author_gsid") and _uncredited(level)}
+        async for claim in db.compuch_claims.find({}, {"_id": 0, "gsid": 1}):
+            if claim["gsid"] in waiting:
+                done += await credit(claim["gsid"])
         if done:
             logger.warning("credited %d levels uploaded from the game to their authors' Discord accounts", done)
     except Exception:

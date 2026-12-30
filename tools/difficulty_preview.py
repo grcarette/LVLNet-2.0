@@ -22,13 +22,14 @@ def main():
     uri = input("Connection string: ").strip()
     db = MongoClient(uri, serverSelectionTimeoutMS=15000)["LVLNet2"]
     rows = list(db.tries.find({}, model.VISIT_FIELDS))
+    data = model.Data()
+    data.add(rows)
     now = {d["code"]: d for d in db.level_difficulty.find({"players": 1}, {"_id": 0})}
-    data = model.build(rows)
-    _, b, lam = model.fit(data["obs"], len(data["players"]), len(data["levels"]), data["b0"])
-    names = {d["code"]: d.get("name") for d in db.levels.find({"code": {"$in": sorted(set(now) | set(data["levels"]))}}, {"code": 1, "name": 1})}
+    _, b, lam = data.fitted()
+    names = {d["code"]: d.get("name") for d in db.levels.find({"code": {"$in": sorted(set(now) | set(data.levels))}}, {"code": 1, "name": 1})}
     new = {}
-    for code, i in data["levels"].items():
-        n = data["level_players"][code]
+    for code, i in data.levels.items():
+        n = data.level_players[code]
         new[code] = (model.expected_tries(0.0, b[i], lam), n >= model.MIN_PLAYERS_RATED, n)
     print("%d visits, %d levels now, %d with the new rules, rated: %d now, %d new" % (
         len(rows), len(now), len(new), sum(1 for d in now.values() if d.get("rated")), sum(1 for e in new.values() if e[1])))

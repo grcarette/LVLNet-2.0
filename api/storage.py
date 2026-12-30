@@ -5,8 +5,8 @@ The database plan has a hard limit on documents and indexes, all databases of th
 log in, and nothing that needs a login works: that stopped every upload on 2026-12-25, after the pictures of the
 levels uploaded from the game had filled it. So:
 
-  - Thumbnails are stored as JPEG (encode_thumbnail), a fifth of the PNGs kept before. Each start converts the PNGs
-    that are left (shrink_thumbnails). A thumbnail with see-through parts stays PNG.
+  - Thumbnails are stored as JPEG (encode_thumbnail), a fifth of the PNGs kept before. A start converts the PNGs
+    that are left, until none is (shrink_thumbnails). A thumbnail with see-through parts stays PNG.
   - Within RESERVE_MB of the limit (STORAGE_LIMIT_MB, 5120 unless set: keep it at the plan's) LVLNet draws no more
     full pictures (room_for_pictures): a new level keeps the game's own thumbnail. Logins, votes and times go on.
   - A write refused for lack of room is a 503 {"reason": "full"}, not a bare 500 (main.py), and GET /health says so.
@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse
 from PIL import Image
 from pymongo.errors import PyMongoError
 
+from .catalog import levels
 from .db import client, db
 from .utils import limiter
 
@@ -132,10 +133,12 @@ async def shrink_thumbnails() -> dict:
     """Converts the PNG thumbnails stored before JPEG ones (see the header). One left as it is gets "kept", so the
     next start doesn't read it again. {"converted", "kept", "freed"}."""
     result = {"converted": 0, "kept": 0, "freed": 0}
+    if await db.meta.find_one({"_id": "thumbnails"}):
+        return result       # done: nothing stores such a PNG any more
     spare = _Spare()
     try:
         for name in THUMBNAIL_HOLDERS:
-            left = {"thumbnail.content_type": "image/png", "thumbnail.kept": {"$ne": True}}
+            left = {"thumbnail.content_type": "image/png", "thumbnail.kept": {"$ne": True}, "thumbnail.data": {"$exists": True}}
             ids = [d["_id"] async for d in db[name].find(left, {"_id": 1})]
             for _id in ids:
                 doc = await db[name].find_one({"_id": _id, **left}, {"thumbnail": 1})
@@ -160,6 +163,7 @@ async def shrink_thumbnails() -> dict:
                          "Level pictures stop at the next start, until there is room and the kit is uploaded again.", spare.size / MB)
         else:
             await asyncio.shield(spare.put_back())
+    await db.meta.update_one({"_id": "thumbnails"}, {"$currentDate": {"shrunk": True}}, upsert=True)
     _forget()
     return result
 
@@ -220,7 +224,7 @@ async def room_for_pictures() -> bool:
 
 
 async def _what_is_stored() -> dict:
-    """The biggest collections, and how much of the levels is pictures. Reads every level once: kept for a while."""
+    """The biggest collections, and how much of the levels is pictures. Kept for a while."""
     global _details
     if time.monotonic() - _details[0] < DETAILS_SECONDS:
         return _details[1]
@@ -231,22 +235,12 @@ async def _what_is_stored() -> dict:
             sizes[name] = round((s.get("size", 0) + s.get("totalIndexSize", 0)) / MB, 1)
         except PyMongoError:
             pass
-    size_of = lambda field: {"$sum": {"$cond": [{"$eq": [{"$type": field}, "binData"]}, {"$binarySize": field}, 0]}}
-    levels = {}
-    async for g in db.levels.aggregate([{"$group": {
-        "_id": {"$ifNull": ["$hidden", False]}, "levels": {"$sum": 1},
-        "with_picture": {"$sum": {"$cond": [{"$eq": [{"$type": "$image.data"}, "binData"]}, 1, 0]}},
-        "pictures": size_of("$image.data"), "thumbnails": size_of("$thumbnail.data"),
-    }}]):
-        levels["unlisted" if g["_id"] else "public"] = {
-            "levels": g["levels"], "with_picture": g["with_picture"],
-            "pictures_mb": round(g["pictures"] / MB, 1), "thumbnails_mb": round(g["thumbnails"] / MB, 1),
-        }
+    await levels.ready()
     used = await used_mb()
     found = {
         "biggest_mb": dict(sorted(sizes.items(), key=lambda kv: -kv[1])[:6]),
         "other_databases_mb": None if used is None else round(max(0.0, used - sum(sizes.values())), 1),
-        "levels": levels,
+        "levels": levels.counts(),
     }
     _details = (time.monotonic(), found)
     return found

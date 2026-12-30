@@ -31,6 +31,16 @@ class LevelHandler:
         self.api_base_url = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")
         self.api_key = os.getenv("PACKS_API_KEY")
 
+    async def random_levels(self, number):
+        """That many tournament legal levels, as the API shows them; none when it can't be reached."""
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                async with session.get(f"{self.api_base_url}/levels/random/{max(1, min(5, number))}") as resp:
+                    return await resp.json() if resp.status == 200 else []
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            print(f"[random level] network error: {e}")
+            return []
+
     async def set_tourney_legality(self, level_code, legality):
         legality_changed = await self.dh.set_tourney_legality(level_code, legality)
         if not legality_changed:

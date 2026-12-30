@@ -11,11 +11,11 @@ from fastapi import (
 )
 from typing import List, Optional
 
-from .. import forum
+from .. import forum, level_store, pictures
 from ..auth import enforce_gsid, require_session
 from ..db import db
 from ..imgur import get_imgur_data
-from ..level_projection import creator_lookup_stages
+from ..catalog import levels
 from ..links import linked_discord, name_creator
 from api.models.level import LevelCreateRequest
 from api.utils import limiter, require_api_key, has_api_key
@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 # here is safe (packs does not import levels, so there is no cycle) and reuses
 # the exact same account-seeding and thumbnail validate/downscale/PNG pipeline.
 from .packs import ensure_account, _process_thumbnail, update_display_name
-from .fetch import SENT_MAX_BYTES, draw_sent, queue_picture
+from .fetch import SENT_MAX_BYTES, draw_sent, picture_response, queue_picture
 
 router = APIRouter(prefix="/levels", tags=["levels"])
 
@@ -41,9 +41,8 @@ def _is_valid_level_code(code: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# Reads. All share the same creator/thumbnail projection; only the $match in
-# front differs. The discovery endpoints (batch / list / random) keep excluding
-# hidden levels exactly as before.
+# Reads, all answered from memory (catalog.py). The discovery endpoints (batch /
+# list / random) leave hidden levels out.
 # --------------------------------------------------------------------------- #
 
 @router.post("/batch")
@@ -58,14 +57,9 @@ async def get_levels_from_list(
     # stagelist this way (its organizers' hidden uploads, POST /levels/hidden,
     # and the bot's Hidden Upload). Pack playback that must include hidden
     # levels uses the pack-scoped resolver GET /packs/{packId}/levels instead.
-    match = {"code": {"$in": codes}}
-    if not trusted:
-        match["hidden"] = {"$ne": True}
-    pipeline = [
-        {"$match": match},
-        *creator_lookup_stages(),
-    ]
-    return await db.levels.aggregate(pipeline).to_list(length=len(codes))
+    await levels.ready()
+    found = map(levels.find, sorted(set(codes)))
+    return [levels.view(level) for level in found if level and (trusted or level.get("hidden") is not True)]
 
 
 @router.get("/by-user/{gsid}")
@@ -84,11 +78,8 @@ async def get_levels_by_user(request: Request, gsid: str):
     gsid = gsid.strip()
     if not gsid:
         raise HTTPException(400, "gsid is required")
-    pipeline = [
-        {"$match": {"author_gsid": gsid}},
-        *creator_lookup_stages(),
-    ]
-    return await db.levels.aggregate(pipeline).to_list(length=None)
+    await levels.ready()
+    return [levels.view(levels.by_id[_id]) for _id in sorted(levels.by_gsid.get(gsid, ()), reverse=True)]
 
 
 MAX_FOLLOWED_IDS = 500
@@ -109,50 +100,44 @@ async def get_levels_by_creators(request: Request, body: CreatorLevelsRequest):
     if len(gsids) + len(discord_ids) > MAX_FOLLOWED_IDS:
         raise HTTPException(400, f"at most {MAX_FOLLOWED_IDS} creator ids")
     limit = max(1, min(body.limit, MAX_CREATOR_LEVELS))
-    who = []
-    if gsids:
-        who.append({"author_gsid": {"$in": gsids}})
-    if discord_ids:
-        who.append({"creators": {"$in": discord_ids}})
-    if not who:
-        return []
-    match = {"hidden": {"$ne": True}, "$or": who}
+    await levels.ready()
+    ids = set()
+    for gsid in gsids:
+        ids |= levels.by_gsid.get(gsid, set())
+    for who in discord_ids:
+        ids |= levels.by_discord.get(who, set())
+    since = None
     if body.since is not None:
-        since = body.since if body.since.tzinfo else body.since.replace(tzinfo=timezone.utc)
-        match["_id"] = {"$gt": ObjectId.from_datetime(since)}
-    found = await db.levels.find(match, {"_id": 1, "code": 1, "author_gsid": 1, "author_name": 1, "creators": 1}).sort("_id", -1).limit(limit).to_list(length=limit)
-    if not found:
-        return []
-    created = {d["code"]: d["_id"].generation_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") for d in found}
-    rows = await db.levels.aggregate([
-        {"$match": {"code": {"$in": list(created)}}},
-        *creator_lookup_stages(),
-    ]).to_list(length=len(created))
+        since = ObjectId.from_datetime(body.since if body.since.tzinfo else body.since.replace(tzinfo=timezone.utc))
     asked = set(gsids) | set(discord_ids)
-    by_code = {d["code"]: d for d in found}
-    for r in rows:
-        r["created"] = created.get(r["code"])
+    rows = []
+    for _id in sorted(ids, reverse=True):
+        if since is not None and _id <= since:
+            break
+        level = levels.by_id[_id]
+        if level.get("hidden") is True:
+            continue
+        row = levels.view(level)
+        row["created"] = _id.generation_time.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
         # Shown under its Discord name, but asked for by its game account (or the other way round): that one is named
         # too, so the caller finds who it asked for.
-        if not any(c["id"] in asked for c in r["creators"]):
-            by = by_code[r["code"]]
-            who = next((i for i in (by.get("author_gsid"), *(by.get("creators") or [])) if i in asked), None)
-            r["creators"].append({"id": who, "username": by.get("author_name") or "Player"})
-    rows.sort(key=lambda r: r["created"] or "", reverse=True)
+        if not any(c["id"] in asked for c in row["creators"]):
+            who = next((i for i in (level.get("author_gsid"), *(level.get("creators") or [])) if i in asked), None)
+            row["creators"].append({"id": who, "username": level.get("author_name") or "Player"})
+        rows.append(row)
+        if len(rows) >= limit:
+            break
     return rows
 
 
 @router.get("/{code}")
 @limiter.limit("120/minute")
 async def get_level(request: Request, code: str):
-    pipeline = [
-        {"$match": {"code": code}},
-        *creator_lookup_stages(),
-    ]
-    results = await db.levels.aggregate(pipeline).to_list(length=1)
-    if not results:
+    await levels.ready()
+    level = levels.find(code)
+    if level is None:
         raise HTTPException(404, "Level not found")
-    return results[0]
+    return levels.view(level)
 
 @router.patch("/{code}/legality", dependencies=[Depends(require_api_key)])
 @limiter.limit("30/minute")
@@ -171,10 +156,8 @@ async def set_level_legality(
     if level.get("mode") != "party":
         raise HTTPException(400, "Only party levels have tournament legality")
 
-    await db.levels.update_one(
-        {"code": code},
-        {"$set": {"tournament_legal": body.tournament_legal}},
-    )
+    await level_store.update(db, {"code": code}, {"$set": {"tournament_legal": body.tournament_legal}})
+    levels.stale()
     return {"code": code, "tournament_legal": body.tournament_legal}
 
 
@@ -193,10 +176,8 @@ async def set_level_review(
     if not level:
         raise HTTPException(404, "Level not found")
 
-    await db.levels.update_one(
-        {"code": code},
-        {"$set": {"under_review": body.under_review}},
-    )
+    await level_store.update(db, {"code": code}, {"$set": {"under_review": body.under_review}})
+    levels.stale()
     return {"code": code, "under_review": body.under_review}
 
 
@@ -205,27 +186,20 @@ async def set_level_review(
 async def get_level_thumbnail(request: Request, code: str):
     """Serve a game-created level's stored thumbnail. Imgur-sourced levels have no
     stored thumbnail (they use `imgur_url`); those return 404 here."""
-    level = await db.levels.find_one({"code": code}, {"_id": 0, "thumbnail": 1})
-    if not level or not level.get("thumbnail"):
+    await levels.ready()
+    level = levels.find(code)
+    picture = await pictures.load(db, code, "thumbnail") if level and level.get("thumbnail") else None
+    if picture is None:
         raise HTTPException(404, "Thumbnail not found")
-    thumb = level["thumbnail"]
-    return Response(
-        content=bytes(thumb["data"]),
-        media_type=thumb.get("content_type", "image/png"),
-        headers={"X-Content-Type-Options": "nosniff"},
-    )
+    return picture_response(request, picture, 300)
 
 
 @router.get("/random/{amount}")
 @limiter.limit("120/minute")
 async def get_random_levels(request: Request, amount: int):
     amount = max(1, min(amount, 5))
-    pipeline = [
-        {"$match": {"tournament_legal": True, "hidden": {"$ne": True}}},
-        {"$sample": {"size": amount}},
-        *creator_lookup_stages(),
-    ]
-    return await db.levels.aggregate(pipeline).to_list(length=amount)
+    await levels.ready()
+    return [levels.view(level) for level in levels.draw(amount)]
 
 
 @router.get("/")
@@ -235,15 +209,14 @@ async def list_levels(
     tournament_legal: bool | None = None,
     mode: str = "party",
 ):
-    query = {"mode": mode.lower(), "hidden": {"$ne": True}}
-    if tournament_legal is not None:
-        query["tournament_legal"] = True
-
-    pipeline = [
-        {"$match": query},
-        *creator_lookup_stages(),
-    ]
-    return await db.levels.aggregate(pipeline).to_list(length=None)
+    await levels.ready()
+    body, packed, etag = await levels.whole_list(mode.lower(), tournament_legal is not None)
+    headers = {"ETag": etag, "Vary": "Accept-Encoding"}
+    if request.headers.get("If-None-Match") in (etag, f"W/{etag}"):
+        return Response(status_code=304, headers=headers)
+    if "gzip" in request.headers.get("Accept-Encoding", ""):
+        return Response(packed, media_type="application/json", headers={**headers, "Content-Encoding": "gzip"})
+    return Response(body, media_type="application/json", headers=headers)
 
 
 # --------------------------------------------------------------------------- #
@@ -287,7 +260,8 @@ async def _upload_one(body: LevelCreateRequest):
                 "mode": mode,
                 "hidden": False,
             }
-            await db.levels.update_one({"code": code}, {"$set": update})
+            await level_store.update(db, {"code": code}, {"$set": update})
+            levels.stale()
             return {
                 "code": code,
                 "created": False,
@@ -307,7 +281,8 @@ async def _upload_one(body: LevelCreateRequest):
         "tournament_legal": False,
         "hidden": body.hidden,
     }
-    await db.levels.insert_one(level_doc)
+    await level_store.insert(db, level_doc)
+    levels.stale()
     return {
         "code": code,
         "name": level_doc["name"],
@@ -421,7 +396,7 @@ async def create_level_from_game(
     if existing is not None and existing.get("picture_state") == "wrong_author":
         if existing.get("author_gsid") == gsid:
             raise HTTPException(409, "The game says another player made this level")
-        await db.levels.delete_one({"_id": existing["_id"]})      # it wasn't theirs: whoever made it takes it over
+        await level_store.remove(db, {"_id": existing["_id"]})      # it wasn't theirs: whoever made it takes it over
         existing = None
     if existing is not None:
         if existing.get("author_gsid") != gsid:
@@ -433,10 +408,11 @@ async def create_level_from_game(
         if display_name:
             change["$set"]["author_name"] = display_name
         if thumbnail_doc is not None:
-            change["$set"]["thumbnail"] = thumbnail_doc
+            change["$set"]["thumbnail"] = await pictures.store(db, code, "thumbnail", thumbnail_doc)
         if discord is not None and not existing.get("creators"):
             change["$set"]["creators"] = [discord]
-        await db.levels.update_one({"code": code}, change)
+        await level_store.update(db, {"code": code}, change)
+        levels.stale()
         if not existing.get("image") and (packed or existing.get("picture_state") != "queued"):
             if not (packed and await draw_sent(code, gsid, packed)):
                 await queue_picture(code)
@@ -452,12 +428,13 @@ async def create_level_from_game(
         "author_name": display_name or "",
         "tournament_legal": False,  # arbiters set legality later, as today
         "hidden": hidden,
-        "thumbnail": thumbnail_doc,
+        "thumbnail": await pictures.store(db, code, "thumbnail", thumbnail_doc),
         "source": "game",
         "forum_pending": not hidden,                 # the bot posts it once its picture is drawn
         "forum_pending_since": datetime.now(timezone.utc),
     }
-    await db.levels.insert_one(level_doc)
+    await level_store.insert(db, level_doc)
+    levels.stale()
     if not (packed and await draw_sent(code, gsid, packed)):
         await queue_picture(code)
     return {"code": code, "hidden": hidden, "created": True}
@@ -509,7 +486,8 @@ async def delete_level(request: Request, code: str, gsid: Optional[str] = Depend
     removes its forum posts. 404 when LVLNet doesn't have it, 403 when it isn't the caller's."""
     level = await _level_to_change(code, gsid)
     await forum.take_down(level, "deleted")
-    await db.levels.delete_one({"_id": level["_id"]})
+    await level_store.remove(db, {"_id": level["_id"]})
+    levels.stale()
     # One a game is fetching right now stays: its answer finds no level and does nothing.
     await db.level_fetch_jobs.delete_many({"code": level["code"], "kind": {"$in": ["picture", "check"]}, "state": "queued"})
     return {"code": level["code"], "removed": True}
@@ -529,7 +507,8 @@ async def set_level_listing(request: Request, code: str, body: ListingRequest, g
     if mode and not body.hidden and mode != level.get("mode") and not level.get("tournament_legal"):
         change.setdefault("$set", {})["mode"] = mode
     if change:
-        await db.levels.update_one({"_id": level["_id"]}, change)
+        await level_store.update(db, {"_id": level["_id"]}, change)
+        levels.stale()
     return {"code": level["code"], "hidden": body.hidden, "changed": bool(change)}
 
 
@@ -607,11 +586,7 @@ async def create_hidden_level(request: Request, body: HiddenLevelRequest):
 
     if discord_id is not None:
         # The bot keeps Discord's current display name here; never overwrite it.
-        await db.users.update_one(
-            {"discord_id": discord_id},
-            {"$setOnInsert": {"discord_id": discord_id, "username": author_name}},
-            upsert=True,
-        )
+        await name_creator(discord_id, author_name, seeded=False)
 
     fields = {
         "imgur_url": imgur_url,
@@ -627,7 +602,8 @@ async def create_hidden_level(request: Request, body: HiddenLevelRequest):
             update["$set"]["author_name"] = author_name
         else:
             update["$unset"] = {"author_name": ""}
-        await db.levels.update_one({"code": code}, update)
+        await level_store.update(db, {"code": code}, update)
+        levels.stale()
         return {"code": code, "name": name, "hidden": True, "created": False}
 
     level_doc = {
@@ -638,5 +614,6 @@ async def create_hidden_level(request: Request, body: HiddenLevelRequest):
     }
     if discord_id is None:
         level_doc["author_name"] = author_name
-    await db.levels.insert_one(level_doc)
+    await level_store.insert(db, level_doc)
+    levels.stale()
     return {"code": code, "name": name, "hidden": True, "created": True}

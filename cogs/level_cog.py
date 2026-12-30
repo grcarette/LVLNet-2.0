@@ -63,7 +63,7 @@ class LevelCog(commands.Cog):
     async def random_level(self, interaction: discord.Interaction, number: int = 1):
         await interaction.response.defer(ephemeral=False)
 
-        levels = await self.bot.dh.get_random_levels(number, tournament_legal=True)
+        levels = await self.bot.lh.random_levels(number)
         
         if not levels:
             await interaction.followup.send("Error retrieving levels.")
@@ -72,11 +72,7 @@ class LevelCog(commands.Cog):
         embed_list = []
 
         for level in levels:
-            creator_names = []
-            for creator_id in level['creators']:
-                username = await self.bot.dh.get_username(creator_id)
-                creator_names.append(username)
-            creators_string = ", ".join(creator_names)
+            creators_string = ", ".join(c['username'] or 'Player' for c in level['creators']) or "Unknown"
             embed = discord.Embed(
                 title=level['name'],
                 color=discord.Color.blue()

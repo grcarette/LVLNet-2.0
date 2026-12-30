@@ -19,10 +19,25 @@ from api.routes.levels import router as levels_router
 from api.routes.times import router as times_router
 from api.routes.versions import router as versions_router
 from api.utils import limiter
+from api import pictures
+from api.catalog import levels, warm
 from api.db import db
 from api.difficulty import nightly as difficulty_nightly
+from api.level_store import REMOVALS, REMOVALS_KEPT_DAYS
 from api.links import credit_all
 from api.storage import is_full, router as storage_router, shrink_at_start
+
+
+async def tidy_pictures():
+    """The stored thumbnails small, then every picture out of the levels (storage.py, pictures.py): both happen once."""
+    await shrink_at_start()
+    try:
+        if await pictures.move_all(db):
+            levels.look_fully()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print(f"[pictures] moving them stopped; the next start goes on: {type(e).__name__}: {e}")
 
 
 @asynccontextmanager
@@ -145,18 +160,27 @@ async def lifespan(app: FastAPI):
         await db.users.create_index([("seeded", 1)], name="users_seeded", partialFilterExpression={"seeded": True})
     except Exception as e:
         print(f"[creators] no index on the names to look up: {type(e).__name__}: {e}")
-    # One name per creator: two rows would list them twice (api/level_projection.py). On its own, so that rows from
+    # One name per creator: two rows would list them twice. On its own, so that rows from
     # before this index can't keep the ones above from being made.
     try:
         await db.users.create_index([("discord_id", 1)], name="users_discord", unique=True)
     except Exception as e:
         print(f"[creators] no unique names: {type(e).__name__}: {e}")
+    # What changed since the last look (api/catalog.py).
+    try:
+        await db.levels.create_index([("changed", 1)], name="levels_changed", sparse=True)
+        await db.users.create_index([("changed", 1)], name="users_changed", sparse=True)
+        await db[REMOVALS].create_index([("at", 1)], name="removals_at", expireAfterSeconds=REMOVALS_KEPT_DAYS * 24 * 3600)
+        await pictures.look(db)
+    except Exception as e:
+        print(f"[levels] no index on the changes: {type(e).__name__}: {e}")
     # The level-picture art kit lives in the database (api/routes/render_kit.py): unpack it for this run.
     try:
         await load_stored_kit()
     except Exception as e:
         print(f"[render-kit] couldn't load the stored kit: {type(e).__name__}: {e}")
-    jobs = [asyncio.create_task(difficulty_nightly()), asyncio.create_task(shrink_at_start()), asyncio.create_task(credit_all())]
+    await warm()
+    jobs = [asyncio.create_task(job()) for job in (difficulty_nightly, tidy_pictures, credit_all)]
     yield
     for job in jobs:
         job.cancel()

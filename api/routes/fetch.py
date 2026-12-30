@@ -41,10 +41,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from PIL import Image
 from pydantic import BaseModel
 
-from .. import forum, level_render, storage
+from .. import forum, level_render, level_store, pictures, storage
 from ..auth import require_session
+from ..catalog import levels
 from ..db import db
 from ..links import someone_elses
+from ..memo import Memo
 from ..utils import limiter, require_api_key
 from .packs import THUMBNAIL_BOUNDS, ensure_account, update_display_name
 
@@ -59,6 +61,23 @@ BUSY_RETRY_SECONDS = 5       # ... and right after it finished one
 SENT_MAX_BYTES = 2 * 1024 * 1024     # the gzipped level file that comes with an upload (Barnyard's requests stop at 1 MB)
 NAME_MAX = 100
 CODE_RE = re.compile(r"^[A-Z0-9]{4}-?[A-Z0-9]{4}$")
+
+# Every open game asks for work once a minute, and there hardly ever is any: that there is none is remembered until a
+# job is queued. (Every job is queued here.)
+_no_work = Memo(120, 1)
+
+
+async def _queue(job: dict):
+    """A new job. Its _id."""
+    _id = (await db.level_fetch_jobs.insert_one(job)).inserted_id
+    _no_work.drop("jobs")
+    return _id
+
+
+async def _change_level(query: dict, change: dict):
+    result = await level_store.update(db, query, change)
+    levels.stale()
+    return result
 
 
 def _now() -> datetime:
@@ -130,7 +149,7 @@ async def _picture_failed(job: dict, why: str):
     without one."""
     if job.get("kind") != "picture":
         return
-    await db.levels.update_one({"code": job["code"], "picture_state": "queued"}, {"$set": {"picture_state": "failed", "picture_error": why[:300]}})
+    await _change_level({"code": job["code"], "picture_state": "queued"}, {"$set": {"picture_state": "failed", "picture_error": why[:300]}})
 
 
 async def queue_picture(code: str) -> bool:
@@ -139,15 +158,15 @@ async def queue_picture(code: str) -> bool:
     "no_room"). The level is marked picture_state "queued"."""
     if not level_render.available() or not await storage.room_for_pictures():
         state = "no_room" if level_render.available() else "none"
-        await db.levels.update_one({"code": code}, {"$set": {"picture_state": state}})
+        await _change_level({"code": code}, {"$set": {"picture_state": state}})
         return False
     if not await db.level_fetch_jobs.find_one({"code": code, "kind": "picture", "state": {"$in": ["queued", "fetching"]}}):
         now = _now()
-        await db.level_fetch_jobs.insert_one({
+        await _queue({
             "code": code, "kind": "picture", "state": "queued", "requested_at": now, "updated_at": now,
             "attempts": 0, "tried_by": [], "error": "",
         })
-    await db.levels.update_one({"code": code}, {"$set": {"picture_state": "queued"}, "$unset": {"picture_error": ""}})
+    await _change_level({"code": code}, {"$set": {"picture_state": "queued"}, "$unset": {"picture_error": ""}})
     return True
 
 
@@ -172,8 +191,8 @@ async def draw_sent(code: str, gsid: str, packed: bytes) -> bool:
         if await db.level_fetch_jobs.find_one({"code": code, "kind": "picture", "state": "fetching"}, {"_id": 1}):
             return True      # a game is sending it right now
         job = {"code": code, "kind": "picture", **mine}
-        job["_id"] = (await db.level_fetch_jobs.insert_one(job)).inserted_id
-    await db.levels.update_one({"code": code}, {"$set": {"picture_state": "queued"}, "$unset": {"picture_error": ""}})
+        job["_id"] = await _queue(job)
+    await _change_level({"code": code}, {"$set": {"picture_state": "queued"}, "$unset": {"picture_error": ""}})
     task = asyncio.create_task(_draw_sent(job, packed))
     _drawing.add(task)
     task.add_done_callback(_drawing.discard)
@@ -189,7 +208,7 @@ async def _draw_sent(job: dict, packed: bytes):
         else:
             await _fail_attempt(job, _not_drawn(root), True)
         now = _now()
-        await db.level_fetch_jobs.insert_one({      # is it their level, and this its file? Another player's game must say so
+        await _queue({      # is it their level, and this its file? Another player's game must say so
             "code": job["code"], "kind": "check", "file": _digest(text), "state": "queued", "requested_at": now,
             "updated_at": now, "attempts": 0, "tried_by": [job["claimed_by"]], "error": "",
         })
@@ -245,8 +264,7 @@ async def request_level_by_code(request: Request, body: CodeLevelRequest):
         "tried_by": [],
         "error": "",
     }
-    res = await db.level_fetch_jobs.insert_one(job)
-    job["_id"] = res.inserted_id
+    job["_id"] = await _queue(job)
     return _job_view(job)
 
 
@@ -267,15 +285,22 @@ async def level_by_code_status(request: Request, job_id: str):
 @limiter.limit("120/minute")
 async def get_level_image(request: Request, code: str):
     """A code-posted level's full picture (JPEG, up to 2048 px a side). Imgur levels have none: 404."""
-    level = await db.levels.find_one({"code": code}, {"_id": 0, "image": 1})
-    if not level or not level.get("image"):
+    await levels.ready()
+    level = levels.find(code)
+    picture = await pictures.load(db, code, "image") if level and level.get("image") else None
+    if picture is None:
         raise HTTPException(404, "Image not found")
-    image = level["image"]
-    return Response(
-        content=bytes(image["data"]),
-        media_type=image.get("content_type", "image/jpeg"),
-        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "public, max-age=86400"},
-    )
+    return picture_response(request, picture, 86400)
+
+
+def picture_response(request: Request, picture, seconds: int) -> Response:
+    """A stored picture (pictures.load), which a browser may keep for `seconds`; asking again then costs no picture
+    when it is still the same."""
+    data, content_type, etag = picture
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": f"public, max-age={seconds}", "ETag": etag}
+    if request.headers.get("If-None-Match") in (etag, f"W/{etag}"):
+        return Response(status_code=304, headers=headers)
+    return Response(content=data, media_type=content_type, headers=headers)
 
 
 # --------------------------------------------------------------------------- #
@@ -286,6 +311,12 @@ async def get_level_image(request: Request, code: str):
 @limiter.limit("120/minute")
 async def claim_fetch_job(request: Request, gsid: str = Depends(require_session)):
     """One job for this game, or none and when to ask again."""
+    if _no_work.get("jobs"):
+        return {"job": None, "retry_after": IDLE_RETRY_SECONDS}
+    mark = _no_work.mark
+    if not await db.level_fetch_jobs.find_one({"state": {"$in": ["queued", "fetching"]}}, {"_id": 1}):
+        _no_work.put("jobs", True, mark)
+        return {"job": None, "retry_after": IDLE_RETRY_SECONDS}
     now = _now()
     # Old queued jobs fail first, so a game never fetches a level nobody waits for any more.
     stale = db.level_fetch_jobs.find({"state": {"$in": ["queued", "fetching"]}, "requested_at": {"$lt": now - timedelta(minutes=QUEUE_MINUTES)}})
@@ -359,12 +390,15 @@ def _not_drawn(root) -> str:
 async def _store_picture(job: dict, jpeg: bytes, by: str, thumbnail: bool = False):
     """The picture of a level uploaded from the game is drawn: the level gets it, and a thumbnail if it has none
     (thumbnail: even if it has one)."""
-    level = {"code": job["code"]}
-    update = {"image": {"data": Binary(jpeg), "content_type": "image/jpeg"}, "picture_state": "done"}
-    await db.levels.update_one(level, {"$set": update, "$unset": {"picture_error": ""}})
-    if not thumbnail:
-        level["thumbnail"] = None
-    await db.levels.update_one(level, {"$set": {"thumbnail": _thumbnail(jpeg)}})
+    code = job["code"]
+    level = await db.levels.find_one({"code": code}, {"thumbnail.content_type": 1})
+    if level:
+        update = {"image": await pictures.store(db, code, "image", {"data": Binary(jpeg), "content_type": "image/jpeg"}), "picture_state": "done"}
+        if thumbnail or not level.get("thumbnail"):
+            update["thumbnail"] = await pictures.store(db, code, "thumbnail", _thumbnail(jpeg))
+        found = await _change_level({"code": code}, {"$set": update, "$unset": {"picture_error": ""}})
+        if not found.matched_count:      # deleted meanwhile
+            await pictures.drop(db, code)
     await db.level_fetch_jobs.update_one(
         {"_id": job["_id"]},
         {"$set": {"state": "done", "error": "", "fetched_by": by, "updated_at": _now(), "lease_until": None}},
@@ -384,10 +418,11 @@ async def _not_theirs(job: dict, level: dict) -> str:
     """The game says someone else made this level than the player who uploaded it (see the header)."""
     why = "the game says another player made this level than the one who uploaded it"
     await db.level_fetch_jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "failed", "error": why, "updated_at": _now(), "lease_until": None}})
-    await db.levels.update_one({"code": job["code"]}, {
+    await _change_level({"code": job["code"]}, {
         "$set": {"picture_state": "wrong_author", "picture_error": why, "forum_pending": False, "hidden": True, "creators": []},
         "$unset": {"image": "", **{f: "" for f in forum.POST_FIELDS}},
     })
+    await pictures.drop(db, job["code"], "image")
     await forum.take_down(level, "wrong_author")
     return why
 
@@ -438,7 +473,8 @@ async def fetch_job_result(request: Request, job_id: str, body: FetchResult, gsi
         if job["kind"] == "check":      # what was drawn from the other file goes, and the game's is drawn, as for a picture job
             job["kind"], other_file = "picture", True
             await db.level_fetch_jobs.update_one({"_id": job["_id"]}, {"$set": {"kind": "picture"}})
-            await db.levels.update_one({"code": job["code"]}, {"$set": {"picture_state": "queued"}, "$unset": {"image": ""}})
+            await _change_level({"code": job["code"]}, {"$set": {"picture_state": "queued"}, "$unset": {"image": ""}})
+            await pictures.drop(db, job["code"], "image")
 
     try:
         root = level_render.parse_level(_level_text(body))
@@ -468,11 +504,13 @@ async def fetch_job_result(request: Request, job_id: str, body: FetchResult, gsi
             await update_display_name(author_gsid, author_name)
 
     code = job["code"]
-    existing = await db.levels.find_one({"code": code})
+    existing = await db.levels.find_one({"code": code}, {"image": 0, "thumbnail": 0})
     if existing:
         if existing.get("hidden") and not job["hidden"] and any(c in existing.get("creators", []) for c in job["creators"]):
-            update = {"name": name, "creators": job["creators"], "mode": job["mode"], "hidden": False, "image": image, "thumbnail": thumb, "source": "code"}
-            await db.levels.update_one({"code": code}, {"$set": update})
+            update = {"name": name, "creators": job["creators"], "mode": job["mode"], "hidden": False, "source": "code"}
+            update["image"] = await pictures.store(db, code, "image", image)
+            update["thumbnail"] = await pictures.store(db, code, "thumbnail", thumb)
+            await _change_level({"code": code}, {"$set": update})
             created, unhidden = False, True
         else:
             await _fail_attempt(job, "A level with that code already exists", True)
@@ -486,14 +524,15 @@ async def fetch_job_result(request: Request, job_id: str, body: FetchResult, gsi
             "creators": job["creators"],
             "tournament_legal": False,
             "hidden": job["hidden"],
-            "thumbnail": thumb,
-            "image": image,
+            "thumbnail": await pictures.store(db, code, "thumbnail", thumb),
+            "image": await pictures.store(db, code, "image", image),
             "source": "code",
         }
         if author_gsid:
             doc["author_gsid"] = author_gsid
             doc["author_name"] = author_name
-        await db.levels.insert_one(doc)
+        await level_store.insert(db, doc)
+        levels.stale()
         created, unhidden = True, False
 
     level = {

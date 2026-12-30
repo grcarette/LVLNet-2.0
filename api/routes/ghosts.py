@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 from api.utils import limiter
 from ..auth import require_session
 from ..db import db
+from .wr import level_changed
 
 router = APIRouter(tags=["ghosts"])
 
@@ -234,6 +235,7 @@ async def post_ghost(request: Request, body: GhostUpload, gsid: str = Depends(re
     await db.ghosts.replace_one(key, doc, upsert=True)
     if body.wr:
         await db.ghost_wrs.insert_one(dict(doc))
+    level_changed(code)
     if old and old["hash"] != h:
         await _drop(old["hash"])
     return {"stored": True, "hash": h}

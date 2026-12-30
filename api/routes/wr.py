@@ -25,6 +25,7 @@ from pymongo.errors import DuplicateKeyError
 from api.utils import limiter
 from ..auth import require_session
 from ..db import db
+from ..memo import Memo
 
 router = APIRouter(tags=["wr"])
 
@@ -33,6 +34,14 @@ BOARDS = ("fastest", "coins")
 MODES = ("off", "mine", "every")
 KEEP_DAYS = 90
 MAX_LIST = 100
+
+# Every open game asks for its notifications once a minute, and they hardly ever change: gsid -> (the levels it tracks,
+# the answer), until the player tracks other levels, or one of them gets a record or a ghost (level_changed).
+_answers = Memo(600, 20_000)
+
+
+def level_changed(code: str):
+    _answers.drop_where(lambda answer: code in answer[0])
 
 
 def _code(raw: str) -> str:
@@ -99,6 +108,7 @@ async def post_record(request: Request, body: Record, gsid: str = Depends(requir
         result = await db.wr_events.update_one(key, {"$setOnInsert": doc}, upsert=True)
     except DuplicateKeyError:
         return {"stored": False}
+    level_changed(code)
     return {"stored": result.upserted_id is not None}
 
 
@@ -119,6 +129,7 @@ async def put_track(request: Request, body: Track, gsid: str = Depends(require_s
         await db.wr_track.delete_one(key)
     else:
         await db.wr_track.update_one(key, {"$set": {"mode": body.mode}, "$setOnInsert": {"since": datetime.now(timezone.utc)}}, upsert=True)
+    _answers.drop(gsid)
     return {"code": code, "players": body.players, "mode": body.mode}
 
 
@@ -130,13 +141,21 @@ async def get_track(request: Request, code: str = Query(...), players: int = Que
     return {"code": code, "players": players, "mode": t["mode"] if t else "off"}
 
 
-async def _ghost(e) -> Optional[str]:
-    near = {"$gte": e["seconds"] - 0.0005, "$lte": e["seconds"] + 0.0005}
-    key = {"code": e["code"], "players": e["players"], "board": e["board"], "gsid": e["gsid"], "seconds": near}
-    g = await db.ghosts.find_one(key, {"hash": 1})
-    if not g:
-        g = await db.ghost_wrs.find_one(key, {"hash": 1}, sort=[("at", -1)])
-    return g["hash"] if g else None
+async def _name_ghosts(records: list):
+    """Gives each record its setter's ghost: the one they have on the board if it is of that run, else the one kept
+    from when it was the record."""
+    if not records:
+        return
+    whose = {"code": {"$in": sorted({r["code"] for r in records})}, "gsid": {"$in": sorted({r["gsid"] for r in records})}}
+    fields = {"_id": 0, "code": 1, "players": 1, "board": 1, "gsid": 1, "seconds": 1, "hash": 1}
+    kept = {}
+    async for g in db.ghosts.find(whose, fields):
+        kept.setdefault((g["code"], g["players"], g["board"], g["gsid"]), []).append(g)
+    async for g in db.ghost_wrs.find(whose, fields).sort("at", -1):
+        kept.setdefault((g["code"], g["players"], g["board"], g["gsid"]), []).append(g)
+    for r in records:
+        theirs = kept.get((r["code"], r["players"], r["board"], r["gsid"]), [])
+        r["ghost"] = next((g["hash"] for g in theirs if abs(g["seconds"] - r["seconds"]) <= 0.0005), None)
 
 
 @router.get("/wr/notifications")
@@ -145,6 +164,10 @@ async def notifications(request: Request, gsid: str = Depends(require_session)):
     """The new records on this player's tracked levels, newest first (the last 90 days, at most 100), and
     every level the player tracks."""
     now = datetime.now(timezone.utc)
+    known = _answers.get(gsid)
+    if known:
+        return {"now": _unix(now), **known[1]}
+    mark = _answers.mark
     tracks = {}
     async for t in db.wr_track.find({"gsid": gsid}):
         tracks[(t["code"], t["players"])] = t
@@ -167,9 +190,12 @@ async def notifications(request: Request, gsid: str = Depends(require_session)):
                 "id": str(e["_id"]), "code": e["code"], "players": e["players"], "board": e["board"],
                 "gsid": e["gsid"], "name": e.get("name", ""), "seconds": e["seconds"], "level_name": e.get("level_name", ""),
                 "prev_gsid": e.get("prev_gsid"), "prev_name": e.get("prev_name"), "prev_seconds": e.get("prev_seconds"),
-                "yours": yours, "at": _unix(e["at"]), "ghost": await _ghost(e),
+                "yours": yours, "at": _unix(e["at"]), "ghost": None,
             })
             if len(out) >= MAX_LIST:
                 break
+    await _name_ghosts(out)
     listed = [{"code": c, "players": p, "mode": t["mode"]} for (c, p), t in sorted(tracks.items())]
-    return {"now": _unix(now), "tracked": len(tracks), "tracks": listed, "notifications": out}
+    answer = {"tracked": len(tracks), "tracks": listed, "notifications": out}
+    _answers.put(gsid, ({c for c, _ in tracks}, answer), mark)
+    return {"now": _unix(now), **answer}

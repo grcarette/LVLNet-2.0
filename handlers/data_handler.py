@@ -1,5 +1,7 @@
 import motor.motor_asyncio
-import os  
+import os
+
+from api import level_store
 
 class DataHandler:
     def __init__(self, bot, db_name="LVLNet2"):
@@ -23,33 +25,14 @@ class DataHandler:
             username = await self.get_username(user_id)
             await self.register_user(user_id, username)
 
-        result = await self.level_collection.insert_one(level_data)
-        return result.inserted_id
+        return await level_store.insert(self.db, level_data)
 
     async def remove_level(self, level_code):
-        result = await self.level_collection.delete_one({'code': level_code})
-        return result.deleted_count
+        return await level_store.remove(self.db, {'code': level_code})
 
     async def get_level(self, level_code):
-        level = await self.level_collection.find_one({'code': level_code})
+        level = await self.level_collection.find_one({'code': level_code}, {'image.data': 0, 'thumbnail.data': 0})
         return level
-
-    async def get_random_levels(self, number=1, tournament_legal=True):
-        query = {'hidden': {'$ne': True}}
-        if tournament_legal:
-            query['tournament_legal'] = True
-
-        if number > 5:
-            number = 5
-
-        pipeline = [
-            {'$match': query},
-            {'$sample': {'size': number}},
-        ]
-        levels = []
-        async for level in self.level_collection.aggregate(pipeline):
-            levels.append(level)
-        return levels
 
     async def update_level(self, level_code, update_data):
         if 'creators' in update_data:
@@ -57,10 +40,7 @@ class DataHandler:
                 username = await self.get_username(user_id)
                 await self.register_user(user_id, username)
 
-        result = await self.level_collection.update_one(
-            {'code': level_code},
-            {'$set': update_data},
-        )
+        result = await level_store.update(self.db, {'code': level_code}, {'$set': update_data})
         return result.modified_count
 
     async def attach_posts_to_level(self, level_code, posts):
@@ -76,7 +56,8 @@ class DataHandler:
         return result.matched_count > 0
 
     async def set_tourney_legality(self, level_code, is_legal):
-        result = await self.level_collection.update_one(
+        result = await level_store.update(
+            self.db,
             {
                 'code': level_code,
                 'mode': 'party'
@@ -100,9 +81,9 @@ class DataHandler:
             'discord_id': discord_id,
             'username': username
         }
-        result = await self.user_collection.insert_one(data)
+        result = await level_store.name_user(self.db, query, {'$setOnInsert': data}, upsert=True)
         await self.bot.logh.log_user(username, discord_id)
-        return result.inserted_id
+        return result.upserted_id
 
     async def get_username(self, discord_id):
         query = {
@@ -135,7 +116,8 @@ class DataHandler:
             username = (await self.bot.fetch_user(int(user['discord_id']))).display_name
         except Exception as e:
             print(f"[creators] no Discord name for {user['discord_id']}: {type(e).__name__}")
-        await self.user_collection.update_one(
+        await level_store.name_user(
+            self.db,
             {'_id': user['_id']},
             {'$set': {'username': username}, '$unset': {'seeded': ''}},
         )
@@ -154,7 +136,8 @@ class DataHandler:
                 await self.register_user(discord_id, username)
 
     async def add_creators(self, level_code, new_creator_ids):
-        await self.level_collection.update_one(
+        await level_store.update(
+            self.db,
             {'code': level_code},
             {'$addToSet': {'creators': {'$each': new_creator_ids}}}
         )

@@ -8,7 +8,7 @@ Once a night this module fits, for 1-player runs:
 
 theta is the player's skill, b the level's difficulty, lambda how much later tries improve (one
 value for everyone). It is the Elo/IRT model, fitted as a whole each night by Newton steps on the
-log-posterior, in plain Python (no numpy on the server). The players' skills and the levels'
+log-posterior. The players' skills and the levels'
 difficulties are stepped in turn, each against the other's newest values: stepping both at once
 overshoots and settles into a two-step bounce far from the best fit (seen on made-up data).
 
@@ -31,12 +31,20 @@ What players see (never theta, anywhere):
     the player's theta.
 """
 import asyncio
+import bisect
+import functools
+import itertools
 import logging
 import math
 import time
+from array import array
 from datetime import datetime, timedelta, timezone
 
+import numpy as np
+from pymongo import ReplaceOne
+
 from .db import db
+from .memo import Memo
 
 logger = logging.getLogger("lvlnet.difficulty")
 
@@ -109,6 +117,7 @@ def guess_tries(attempts, successes, share, tried=0, plays=0):
     return None if tries is not None and (plays or 0) >= CROWD_PLAYS and tries >= EASY_BELOW else tries
 
 
+@functools.lru_cache(maxsize=20_000)      # every client asks with the same counts
 def start_b(counts, lam: float):
     """A level's starting difficulty from the game's counts (attempts, successes, share, tried, plays), or None."""
     attempts, successes, share, tried, plays = counts
@@ -165,56 +174,57 @@ def gap_for(expected_target: float, lam: float) -> float:
     return (lo + hi) / 2.0
 
 
-def fit(observations, n_players, n_levels, b0):
-    """observations: (player index, level index, ln k, tries, clears), a run of tries with about the same k in one. b0: each level's prior mean.
-    Returns (theta list, b list, lambda)."""
-    theta = [0.0] * n_players
-    b = list(b0)
+CHUNK = 500_000         # rows worked on at a time: a few milliseconds, so the requests get their turn
+
+
+def fit(p, l, lk, n, y, n_players, n_levels, b0):
+    """One row of the arrays for each run of tries with about the same k: the player's index, the level's, ln k, the
+    tries and the clears among them. b0: each level's prior mean. Returns (theta, b, lambda)."""
+    theta = np.zeros(n_players)
+    b0 = np.asarray(b0, dtype=float)
+    b = b0.copy()
     lam = LAMBDA0
     inv_t, inv_b, inv_l = 1.0 / THETA_SD ** 2, 1.0 / B_SD ** 2, 1.0 / LAMBDA_SD ** 2
+
+    def rows():
+        """(the rows' slice, what each says beyond the prediction, its weight), as things stand."""
+        for at in range(0, len(p), CHUNK):
+            part = slice(at, at + CHUNK)
+            q = 1.0 / (1.0 + np.exp(b[l[part]] - theta[p[part]] - lam * lk[part]))
+            expected = n[part] * q
+            yield part, y[part] - expected, expected * (1.0 - q)
+
     for _ in range(ITERATIONS):
         # The players' skills against the levels as they stand.
-        g_t = [0.0] * n_players
-        h_t = [0.0] * n_players
-        for p, l, lk, n, y in observations:
-            q = _sigmoid(theta[p] - b[l] + lam * lk)
-            g_t[p] += y - n * q
-            h_t[p] += n * q * (1.0 - q)
-        biggest = 0.0
-        for p in range(n_players):
-            step = (g_t[p] - theta[p] * inv_t) / (h_t[p] + inv_t)
-            step = max(-MAX_STEP, min(MAX_STEP, step))
-            theta[p] += step
-            biggest = max(biggest, abs(step))
+        g, h = np.zeros(n_players), np.zeros(n_players)
+        for part, r, w in rows():
+            g += np.bincount(p[part], r, n_players)
+            h += np.bincount(p[part], w, n_players)
+        step = np.clip((g - theta * inv_t) / (h + inv_t), -MAX_STEP, MAX_STEP)
+        theta = theta + step
+        biggest = np.abs(step).max(initial=0.0)
         # Then the levels and the learning term against the new skills.
-        g_b = [0.0] * n_levels
-        h_b = [0.0] * n_levels
+        g, h = np.zeros(n_levels), np.zeros(n_levels)
         g_l = h_l = 0.0
-        for p, l, lk, n, y in observations:
-            q = _sigmoid(theta[p] - b[l] + lam * lk)
-            r = y - n * q
-            w = n * q * (1.0 - q)
-            g_b[l] -= r
-            h_b[l] += w
-            g_l += r * lk
-            h_l += w * lk * lk
-        for l in range(n_levels):
-            step = (g_b[l] - (b[l] - b0[l]) * inv_b) / (h_b[l] + inv_b)
-            step = max(-MAX_STEP, min(MAX_STEP, step))
-            b[l] = max(-B_LIMIT, min(B_LIMIT, b[l] + step))
-            biggest = max(biggest, abs(step))
-        step = (g_l - (lam - LAMBDA0) * inv_l) / (h_l + inv_l)
-        lam += max(-MAX_STEP, min(MAX_STEP, step))
+        for part, r, w in rows():
+            g -= np.bincount(l[part], r, n_levels)
+            h += np.bincount(l[part], w, n_levels)
+            g_l += float(r @ lk[part])
+            h_l += float((w * lk[part]) @ lk[part])
+        step = np.clip((g - (b - b0) * inv_b) / (h + inv_b), -MAX_STEP, MAX_STEP)
+        b = np.clip(b + step, -B_LIMIT, B_LIMIT)
+        biggest = max(biggest, np.abs(step).max(initial=0.0))
+        lam += max(-MAX_STEP, min(MAX_STEP, (g_l - (lam - LAMBDA0) * inv_l) / (h_l + inv_l)))
         # Moving every skill and every difficulty by the same amount changes no prediction, only the
         # priors, so the steps above crawl along that line: take the best such move in one go.
         if n_players or n_levels:
-            shift = -(sum(theta) * inv_t + sum(b[l] - b0[l] for l in range(n_levels)) * inv_b) / (n_players * inv_t + n_levels * inv_b)
-            theta = [t + shift for t in theta]
-            b = [max(-B_LIMIT, min(B_LIMIT, x + shift)) for x in b]
+            shift = -(theta.sum() * inv_t + (b - b0).sum() * inv_b) / (n_players * inv_t + n_levels * inv_b)
+            theta = theta + shift
+            b = np.clip(b + shift, -B_LIMIT, B_LIMIT)
             biggest = max(biggest, abs(shift))
         if biggest < 1e-4:
             break
-    return theta, b, lam
+    return theta.tolist(), b.tolist(), float(lam)
 
 
 def _when(row) -> float:
@@ -234,7 +244,7 @@ def first_clears(rows):
         visits.setdefault((row["gsid"], row["code"]), []).append(row)
     out = {}
     for key, theirs in visits.items():
-        theirs.sort(key=_when)
+        theirs.sort(key=lambda row: (_when(row), int(row.get("before") or 0)))
         made, kept = 0, []
         for row in theirs:
             if int(row.get("before") or 0) > made or made >= MAX_TRY:
@@ -252,111 +262,190 @@ def first_clears(rows):
     return out
 
 
-def _runs(first: int, last: int, cleared: int):
-    """One visit's tries as the fit's (ln k, tries, clears), the clear on its own."""
-    fails = last - cleared
-    for a, z in _steps(fails):
-        a = max(a, first)
-        if a <= z:
-            yield math.log((a + z) / 2.0), z - a + 1, 0
-    if cleared:
-        yield math.log(last), 1, 1
+RUNS = [run for run in itertools.takewhile(lambda run: run[0] <= MAX_TRY, _steps(2 * MAX_TRY))]
+RUN_STARTS = [a for a, _ in RUNS]
+RUN_LOGS = array("d", (math.log((a + z) / 2.0) for a, z in RUNS))
+RUN_TRIES = array("i", (z - a + 1 for a, z in RUNS))
 
 
-def build(rows):
-    """From stored visit rows to the fit's inputs and the counts shown with the result."""
-    players, levels = {}, {}
-    seeds = {}
-    obs = []
-    per_level_players = {}
-    per_level_tries = {}
-    per_player_tries = {}
-    per_player_levels = {}
-    for row in rows:
-        attempts = row.get("attempts")
-        if attempts:
-            # The counts with the share of finishers win over those without, then the newest (the highest).
-            rank = (row.get("finish") is not None, attempts)
-            if rank > seeds.get(row["code"], ((False, 0), None))[0]:
-                seeds[row["code"]] = (rank, (attempts, row.get("successes") or 0, row.get("finish"), row.get("tried") or 0, row.get("plays") or 0))
-    for (gsid, code), visits in first_clears(rows).items():
-        p = players.setdefault(gsid, len(players))
-        l = levels.setdefault(code, len(levels))
-        n = 0
-        for first, last, cleared in visits:
-            n += last - first + 1
-            obs.extend((p, l, lk, tries, y) for lk, tries, y in _runs(first, last, cleared))
-        per_level_players.setdefault(code, set()).add(gsid)
-        per_level_tries[code] = per_level_tries.get(code, 0) + n
-        per_player_tries[gsid] = per_player_tries.get(gsid, 0) + n
-        per_player_levels.setdefault(gsid, set()).add(code)
-    # A level the counts say nothing about starts as an average one (at 0 it would start as one of about 2 tries).
-    seeded = {l: start_b(seeds[code][1], LAMBDA0) for code, l in levels.items() if code in seeds}
-    known = [b for b in seeded.values() if b is not None]
-    average = sum(known) / len(known) if known else 0.0
-    b0 = [average if seeded.get(l) is None else seeded[l] for l in range(len(levels))]
-    return {
-        "players": players, "levels": levels, "obs": obs, "b0": b0,
-        "level_players": {c: len(s) for c, s in per_level_players.items()},
-        "level_tries": per_level_tries,
-        "player_tries": per_player_tries,
-        "player_levels": {g: len(s) for g, s in per_player_levels.items()},
-    }
+class Data:
+    """The fit's inputs, and the counts shown with the result."""
+
+    def __init__(self):
+        self.players, self.levels = {}, {}              # who and which -> the index in the fit
+        self.lk, self.n, self.y = array("d"), array("i"), array("b")
+        self.whose = array("i"), array("i"), array("i")         # player, level and how many rows, one for each pair
+        self.level_players, self.level_tries, self.player_tries, self.player_levels = {}, {}, {}, {}
+        self.seeds = {}
+
+    def add(self, rows):
+        """All the visits of one or more players."""
+        for row in rows:
+            attempts = row.get("attempts")
+            if attempts:
+                # The counts with the share of finishers win over those without, then the newest (the highest).
+                rank = (row.get("finish") is not None, attempts)
+                if rank > self.seeds.get(row["code"], ((False, 0), None))[0]:
+                    self.seeds[row["code"]] = (rank, (attempts, row.get("successes") or 0, row.get("finish"), row.get("tried") or 0, row.get("plays") or 0))
+        for (gsid, code), visits in first_clears(rows).items():
+            p = self.players.setdefault(gsid, len(self.players))
+            l = self.levels.setdefault(code, len(self.levels))
+            before = len(self.lk)
+            for first, last, cleared in visits:
+                self._run(first, last - cleared)
+                if cleared:
+                    self._row(last, last, 1)
+            for kept, value in zip(self.whose, (p, l, len(self.lk) - before)):
+                kept.append(value)
+            n = sum(last - first + 1 for first, last, _ in visits)
+            for counts, key, more in ((self.level_players, code, 1), (self.level_tries, code, n), (self.player_tries, gsid, n), (self.player_levels, gsid, 1)):
+                counts[key] = counts.get(key, 0) + more
+
+    def _row(self, a, z, cleared):
+        self.lk.append(math.log((a + z) / 2.0))
+        self.n.append(z - a + 1)
+        self.y.append(cleared)
+
+    def _run(self, first, last):
+        """The failed tries `first` to `last` of a visit, in the runs of _steps."""
+        if last < first:
+            return
+        i, j = bisect.bisect_right(RUN_STARTS, first) - 1, bisect.bisect_right(RUN_STARTS, last) - 1
+        self._row(first, min(RUNS[i][1], last), 0)
+        if j > i:
+            self.lk.extend(RUN_LOGS[i + 1:j])
+            self.n.extend(RUN_TRIES[i + 1:j])
+            self.y.extend(bytes(j - i - 1))
+            self._row(RUNS[j][0], min(RUNS[j][1], last), 0)
+
+    def fitted(self):
+        """(theta, b, lambda) of the best fit."""
+        # A level the counts say nothing about starts as an average one (at 0 it would start as one of about 2 tries).
+        seeded = [start_b(self.seeds[code][1], LAMBDA0) if code in self.seeds else None for code in self.levels]
+        known = [b for b in seeded if b is not None]
+        average = sum(known) / len(known) if known else 0.0
+        p, l, rows = (np.frombuffer(a, dtype=np.intc) if len(a) else np.zeros(0, dtype=np.intc) for a in self.whose)
+        as_array = lambda a, kind: np.frombuffer(a, dtype=kind) if len(a) else np.zeros(0, dtype=kind)
+        return fit(np.repeat(p, rows), np.repeat(l, rows), as_array(self.lk, np.double), as_array(self.n, np.intc), as_array(self.y, np.int8),
+                   len(self.players), len(self.levels), [average if b is None else b for b in seeded])
 
 
 VISIT_FIELDS = {"_id": 0, "gsid": 1, "code": 1, "players": 1, "before": 1, "tries": 1, "clears": 1, "at": 1, "received_at": 1,
                 "attempts": 1, "successes": 1, "finish": 1, "tried": 1, "plays": 1}
 
 
-async def run_fit() -> dict:
-    """Reads every visit, fits, and replaces the stored results. Returns a summary."""
+def _by_player(tries):
+    """The stored visits, one player's at a time (the index on gsid has them in that order)."""
+    rows, whose = [], None
+    for row in tries.find({}, VISIT_FIELDS).sort("gsid", 1).batch_size(2000):
+        if row["gsid"] != whose:
+            if rows:
+                yield rows
+            rows, whose = [], row["gsid"]
+        rows.append(row)
+    if rows:
+        yield rows
+
+
+def _replace(results, key, docs):
+    """Writes the new results, then removes whatever this fit didn't produce."""
+    for at in range(0, len(docs), 1000):
+        results.bulk_write([ReplaceOne({k: doc[k] for k in key}, doc, upsert=True) for doc in docs[at:at + 1000]], ordered=False)
+
+
+def _run_fit(db) -> dict:
     started = time.monotonic()
-    rows = await db.tries.find(
-        {}, VISIT_FIELDS,
-    ).to_list(length=None)
-    data = build(rows)
-    theta, b, lam = await asyncio.to_thread(
-        fit, data["obs"], len(data["players"]), len(data["levels"]), data["b0"]
-    )
+    data = Data()
+    for rows in _by_player(db.tries):
+        data.add(rows)
+    theta, b, lam = data.fitted()
     now = datetime.now(timezone.utc)
     level_docs = []
-    for code, l in data["levels"].items():
-        n_players = data["level_players"].get(code, 0)
+    for code, l in data.levels.items():
         expected = expected_tries(0.0, b[l], lam)
         level_docs.append({
             "code": code, "players": 1, "b": b[l], "expected": expected, "tier": tier(expected),
-            "rated": n_players >= MIN_PLAYERS_RATED, "n_players": n_players,
-            "n_tries": data["level_tries"].get(code, 0), "fitted_at": now,
+            "rated": data.level_players[code] >= MIN_PLAYERS_RATED, "n_players": data.level_players[code],
+            "n_tries": data.level_tries[code], "fitted_at": now,
         })
     player_docs = []
-    for gsid, p in data["players"].items():
-        n_tries = data["player_tries"].get(gsid, 0)
-        n_levels = data["player_levels"].get(gsid, 0)
+    for gsid, p in data.players.items():
+        n_tries, n_levels = data.player_tries[gsid], data.player_levels[gsid]
         player_docs.append({
             "gsid": gsid, "theta": theta[p], "n_tries": n_tries, "n_levels": n_levels,
             "established": n_tries >= ESTABLISHED_TRIES and n_levels >= ESTABLISHED_LEVELS,
             "fitted_at": now,
         })
-    # Replace the results: write the new ones, then remove whatever this fit didn't produce.
-    for doc in level_docs:
-        await db.level_difficulty.replace_one({"code": doc["code"], "players": 1}, doc, upsert=True)
-    for doc in player_docs:
-        await db.player_skill.replace_one({"gsid": doc["gsid"]}, doc, upsert=True)
-    await db.level_difficulty.delete_many({"players": 1, "fitted_at": {"$lt": now}})
-    await db.player_skill.delete_many({"fitted_at": {"$lt": now}})
+    _replace(db.level_difficulty, ("code", "players"), level_docs)
+    _replace(db.player_skill, ("gsid",), player_docs)
+    db.level_difficulty.delete_many({"players": 1, "fitted_at": {"$lt": now}})
+    db.player_skill.delete_many({"fitted_at": {"$lt": now}})
     summary = {
-        "lambda": lam, "observations": sum(o[3] for o in data["obs"]), "levels": len(level_docs),
+        "lambda": lam, "observations": sum(data.n), "levels": len(level_docs),
         "rated": sum(1 for d in level_docs if d["rated"]), "players": len(player_docs),
         "seconds": round(time.monotonic() - started, 2), "fitted_at": now, "rules": RULES,
     }
-    await db.difficulty_meta.replace_one({"_id": "fit"}, {"_id": "fit", **summary}, upsert=True)
+    db.difficulty_meta.replace_one({"_id": "fit"}, {"_id": "fit", **summary}, upsert=True)
+    return summary
+
+
+async def run_fit() -> dict:
+    """Reads every visit, fits, and replaces the stored results. Returns a summary. All of it in a thread, with the
+    plain driver under motor's: the requests go on meanwhile."""
+    global _ratings
+    summary = await asyncio.to_thread(_run_fit, db.delegate)
+    _ratings = None
+    _skills.clear()
     logger.info("difficulty fit: %s", {k: v for k, v in summary.items() if k != "fitted_at"})
     return summary
 
 
-async def current_lambda() -> float:
-    meta = await db.difficulty_meta.find_one({"_id": "fit"})
-    return float(meta["lambda"]) if meta and "lambda" in meta else LAMBDA0
+# --------------------------------------------------------------------------- #
+# The last fit's results, in memory: only a fit changes them, and only this process runs one.
+# --------------------------------------------------------------------------- #
+
+RATINGS_SECONDS = 6 * 3600
+
+
+class Ratings:
+    def __init__(self):
+        self.levels = {}        # code -> (b, rated)
+        self.rated = []         # (b, code) of the rated ones, easiest first
+        self.lam = LAMBDA0
+        self.at = time.monotonic()
+
+
+_ratings = None
+_reading = asyncio.Lock()
+_skills = Memo(3600, 20_000)       # gsid -> theta
+
+
+async def ratings() -> Ratings:
+    global _ratings
+    async with _reading:
+        if _ratings is None or time.monotonic() - _ratings.at > RATINGS_SECONDS:
+            new = Ratings()
+            meta = await db.difficulty_meta.find_one({"_id": "fit"})
+            if meta and "lambda" in meta:
+                new.lam = float(meta["lambda"])
+            async for d in db.level_difficulty.find({"players": 1}, {"_id": 0, "code": 1, "b": 1, "rated": 1}).batch_size(2000):
+                new.levels[d["code"]] = (float(d["b"]), bool(d.get("rated")))
+            new.rated = sorted((b, code) for code, (b, rated) in new.levels.items() if rated)
+            _ratings = new
+        return _ratings
+
+
+async def skill(gsid) -> float:
+    """The player's theta; 0, the average, until they are established. Never shown to anybody."""
+    if not gsid:
+        return 0.0
+    theta = _skills.get(gsid)
+    if theta is None:
+        mark = _skills.mark
+        found = await db.player_skill.find_one({"gsid": gsid}, {"theta": 1, "established": 1})
+        theta = float(found["theta"]) if found and found.get("established") else 0.0
+        _skills.put(gsid, theta, mark)
+    return theta
 
 
 async def nightly():

@@ -15,7 +15,10 @@ from datetime import datetime, timedelta, timezone
 
 from discord.ext import commands, tasks
 
-POLL_SECONDS = 5     # each pass is a look at three small indexed or tiny lists
+from api import pictures
+
+POLL_SECONDS = 5     # each pass is a look at two small indexed or tiny lists
+NAMES_EVERY = 12     # ... and every so many passes, one at the names
 PICTURE_WAIT_MINUTES = 20
 BATCH = 5            # posts per pass at most, so a burst of uploads can't stall the bot
 REMOVAL_TRIES = 8
@@ -43,6 +46,7 @@ class ForumQueue(commands.Cog):
         self.bot = bot
         self.levels = bot.dh.level_collection
         self.removals = bot.dh.db["forum_removals"]
+        self.passes = 0
         self.poll.start()
 
     def cog_unload(self):
@@ -50,11 +54,20 @@ class ForumQueue(commands.Cog):
 
     @tasks.loop(seconds=POLL_SECONDS)
     async def poll(self):
-        for step in (self.bot.dh.name_seeded_user, self.post_waiting, self.remove_waiting):
+        steps = [self.post_waiting, self.remove_waiting]
+        if self.passes % NAMES_EVERY == 0:
+            steps.append(self.name_creators)
+        self.passes += 1
+        for step in steps:
             try:
                 await step()
             except Exception as e:  # one bad pass must not stop the loop
                 print(f"[forum queue] {type(e).__name__}: {e}")
+
+    async def name_creators(self):
+        for _ in range(BATCH):
+            if await self.bot.dh.name_seeded_user() is None:
+                return
 
     @poll.before_loop
     async def before_poll(self):
@@ -70,6 +83,7 @@ class ForumQueue(commands.Cog):
                 ready_query(now),
                 {"$set": {"forum_pending": False, "forum_posted_at": now}},
                 sort=[("forum_pending_since", 1)],
+                projection={"image.data": 0, "thumbnail.data": 0},
             )
             if level is None:
                 break
@@ -100,11 +114,11 @@ class ForumQueue(commands.Cog):
     async def post(self, level):
         code = level["code"]
         picture, filename = None, None
-        if level.get("image"):
-            picture, filename = bytes(level["image"]["data"]), f"{code}.jpg"
-        elif level.get("thumbnail"):
-            jpeg = level["thumbnail"].get("content_type") == "image/jpeg"
-            picture, filename = bytes(level["thumbnail"]["data"]), f"{code}.{'jpg' if jpeg else 'png'}"
+        for kind in ("image", "thumbnail"):
+            found = await pictures.load(self.bot.dh.db, code, kind) if level.get(kind) else None
+            if found:
+                picture, filename = found[0], f"{code}.{'jpg' if found[1] == 'image/jpeg' else 'png'}"
+                break
         mode = level.get("mode") or "party"
         level_data = {"code": code, "imgur_url": level.get("imgur_url") or "", "name": level.get("name") or code, "creators": [], "mode": mode}
         names = [await self.bot.dh.get_username(creator) for creator in level.get("creators") or []]

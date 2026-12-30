@@ -8,7 +8,7 @@
 
 A player's skill (theta) is never returned: only the tries it predicts.
 """
-import math
+import bisect
 import re
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -20,11 +20,14 @@ from pymongo import UpdateOne
 from api.utils import limiter, require_api_key
 from .. import difficulty as model
 from ..auth import require_session
+from ..catalog import levels
 from ..db import db
+from ..memo import Memo
 
 router = APIRouter(tags=["difficulty"])
 
 CODE = re.compile(r"^[A-Z0-9]{4}-[A-Z0-9]{4}$")
+_cleared = Memo(3600, 1000)      # gsid -> the levels they have cleared, for For My Skill
 KEPT_CLEARS = 500        # only the first one is used; a long speedrunning session can have thousands
 VISIT_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
@@ -80,6 +83,7 @@ async def post_tries(request: Request, body: TriesBatch, gsid: str = Depends(req
         }
         ops.append(UpdateOne({"gsid": gsid, "visit_id": v.id}, {"$setOnInsert": doc}, upsert=True))
     result = await db.tries.bulk_write(ops, ordered=False)
+    _cleared.drop(gsid)
     return {"stored": result.upserted_count, "known": len(ops) - result.upserted_count}
 
 
@@ -91,13 +95,6 @@ async def optional_session(request: Request) -> Optional[str]:
         return await require_session(request)
     except HTTPException:
         return None
-
-
-async def _theta(gsid: Optional[str]) -> float:
-    if not gsid:
-        return 0.0
-    skill = await db.player_skill.find_one({"gsid": gsid}, {"theta": 1, "established": 1})
-    return float(skill["theta"]) if skill and skill.get("established") else 0.0
 
 
 class LevelCounts(BaseModel):
@@ -126,14 +123,13 @@ async def post_difficulty(request: Request, body: DifficultyQuery, gsid: Optiona
     codes = {}
     for item in body.levels:
         codes[_code(item.code)] = item
-    stored = {d["code"]: d async for d in db.level_difficulty.find({"code": {"$in": list(codes)}, "players": 1})}
-    lam = await model.current_lambda()
-    theta = await _theta(gsid)
+    known = await model.ratings()
+    lam = known.lam
+    theta = await model.skill(gsid)
     out = {}
     for code, item in codes.items():
-        d = stored.get(code)
-        if d is not None:
-            b, rated = float(d["b"]), bool(d.get("rated"))
+        if code in known.levels:
+            b, rated = known.levels[code]
         else:
             b, rated = model.start_b((item.attempts, item.successes, item.finish, item.tried, item.plays), lam), False
             if b is None:
@@ -156,20 +152,25 @@ async def for_my_skill(request: Request, players: int = Query(1, ge=1, le=4), li
     (as far as LVLNet knows) or that LVLNet keeps hidden. [{code, triesForYou}]."""
     if players != 1:
         return {"levels": []}
-    lam = await model.current_lambda()
-    theta = await _theta(gsid)
+    known = await model.ratings()
+    lam = known.lam
+    theta = await model.skill(gsid)
     lo = theta + model.gap_for(model.SKILL_WINDOW[0], lam)
     hi = theta + model.gap_for(model.SKILL_WINDOW[1], lam)
-    cleared = set(await db.tries.distinct("code", {"gsid": gsid, "clears.0": {"$exists": True}}))
-    hidden = set(await db.levels.distinct("code", {"hidden": True}))
+    cleared = _cleared.get(gsid)
+    if cleared is None:
+        mark = _cleared.mark
+        cleared = {v["code"] async for v in db.tries.find({"gsid": gsid, "clears.0": {"$exists": True}}, {"_id": 0, "code": 1})}
+        _cleared.put(gsid, cleared, mark)
+    await levels.ready()
     out = []
-    cursor = db.level_difficulty.find({"players": 1, "rated": True, "b": {"$gte": lo, "$lte": hi}}, {"code": 1, "b": 1}).sort("b", 1)
-    async for d in cursor:
-        if d["code"] in cleared or d["code"] in hidden:
-            continue
-        out.append({"code": d["code"], "triesForYou": max(1, int(round(model.expected_tries(theta, float(d["b"]), lam))))})
-        if len(out) >= limit:
+    for b, code in known.rated[bisect.bisect_left(known.rated, (lo, "")):]:
+        if b > hi or len(out) >= limit:
             break
+        level = levels.find(code)
+        if code in cleared or (level and level.get("hidden") is True):
+            continue
+        out.append({"code": code, "triesForYou": max(1, int(round(model.expected_tries(theta, b, lam))))})
     return {"levels": out}
 
 

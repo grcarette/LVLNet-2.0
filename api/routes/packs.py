@@ -10,6 +10,7 @@ from PIL import Image, UnidentifiedImageError
 
 from ..db import db, client
 from ..scoring import wilson_lower_bound
+from ..memo import Memo
 from ..storage import encode_thumbnail
 from ..auth import require_session, enforce_gsid
 from api.models.rating import VoteRequest
@@ -92,12 +93,17 @@ async def _generate_unique_pack_id() -> str:
 # Accounts / ratings helpers (spec §1.3, §2)
 # --------------------------------------------------------------------------- #
 
+_accounts = Memo(3600, 20_000)      # gsid -> the display name stored last ("" while none was): both writes below are only made once
+
+
 async def ensure_account(gsid: str) -> None:
     """Auto-create the account for `gsid` on first contact (spec §1.3).
 
     Idempotent upsert: `$setOnInsert` only writes the seed fields the first time,
     so an existing account (and any later-paired discord_id) is never touched.
     """
+    if _accounts.get(gsid) is not None:
+        return
     await db.accounts.update_one(
         {"gsid": gsid},
         {
@@ -109,6 +115,7 @@ async def ensure_account(gsid: str) -> None:
         },
         upsert=True,
     )
+    _accounts.put(gsid, "")
 
 def _looks_like_gsid(author) -> bool:
     """gsid authors are non-numeric strings; legacy Discord authors are
@@ -122,8 +129,11 @@ async def update_display_name(gsid: str, display_name: str) -> None:
     name = (display_name or "").strip()
     if not name:
         return
+    if _accounts.get(gsid) == name:
+        return
     await ensure_account(gsid)
     await db.accounts.update_one({"gsid": gsid}, {"$set": {"display_name": name}})
+    _accounts.put(gsid, name)
 
 
 async def _resolve_author_name(author, stored_name: str | None = None) -> str:
@@ -528,6 +538,7 @@ async def list_packs(
 
     pipeline = [
         {"$match": base_match},
+        {"$project": {"thumbnail.data": 0}},      # the pictures would be carried through the sort
         normalize,
         {"$sort": sort_spec},
         {"$facet": {"data": page_pipeline, "meta": [{"$count": "total"}]}},
@@ -572,7 +583,7 @@ async def get_pack(
     as a string — the client's owner check (Unpublish/Delete buttons) reads it
     from this response. Unpublished packs are absent from `packs`, so they
     return 404 here, consistent with how drafts are hidden."""
-    pack = await db.packs.find_one({"pack_id": pack_id, "deleted": {"$ne": True}})
+    pack = await db.packs.find_one({"pack_id": pack_id, "deleted": {"$ne": True}}, {"thumbnail.data": 0})
     if not pack:
         raise HTTPException(404, "Pack not found")
 
